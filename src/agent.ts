@@ -14,6 +14,7 @@ import { resolveModel } from './providers.js';
 import { ThreadMemory } from './memory.js';
 import { EpisodicMemory } from './episodic.js';
 import { SemanticMemory } from './semantic.js';
+import { TENANT_HEADER, agentObjectName, forwardToAgent, vectorNamespace } from './tenancy.js';
 import { GraphMemory } from './graph.js';
 import { RecursiveMemory } from './recursive.js';
 import { measurePhase, ObservabilityCollector } from './observability.js';
@@ -225,7 +226,10 @@ export function createAgent(config: AgentConfig) {
         const vec = this.env[vecBinding] as VectorizeIndex | undefined;
         const ai = this.env[aiBinding] as Ai | undefined;
         if (vec && ai) {
-          this.semantic = new SemanticMemory(vec, ai);
+          this.semantic = new SemanticMemory(vec, ai, {
+            model: config.memory.semantic.model,
+            minScore: config.memory.semantic.minScore,
+          });
         } else {
           console.warn(
             `[honi] Semantic memory enabled but bindings "${vecBinding}" and/or "${aiBinding}" not found. Falling back to DO-only memory.`,
@@ -288,6 +292,13 @@ export function createAgent(config: AgentConfig) {
         request.headers.get('x-thread-id') ??
         new URL(request.url).searchParams.get('threadId') ??
         'default';
+      const tenantId = request.headers.get(TENANT_HEADER) ?? undefined;
+      if (config.resolveTenant && tenantId === undefined) {
+        return new Response(JSON.stringify({ error: 'Tenant not resolved' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
 
       if (request.method === 'GET') {
         const messages = await this.memory.load();
@@ -377,7 +388,12 @@ export function createAgent(config: AgentConfig) {
           graph: this.graph ?? undefined,
           recursive: this.recursive ?? undefined,
           env: this.env,
+          tenantId,
+          threadId,
         };
+        const semanticNamespace = this.semantic
+          ? await vectorNamespace(config.name, tenantId)
+          : undefined;
         const toolRuntime = config.tools?.length
           ? await measurePhase(
               collector,
@@ -450,7 +466,7 @@ export function createAgent(config: AgentConfig) {
               threadId,
               metadata: { phase: 'memory.semantic.search', topK },
             },
-            () => this.semantic!.search(body.message, topK),
+            () => this.semantic!.search(body.message, topK, undefined, semanticNamespace),
           );
           if (results.length > 0) {
             const contextLines = results.map(
@@ -721,22 +737,24 @@ export function createAgent(config: AgentConfig) {
                       },
                       async () => {
                         // Index the user message
-                        await this.semantic!.upsert(crypto.randomUUID(), body.message, {
-                          agent: config.name,
-                          thread: threadId,
-                          role: 'user',
-                        });
+                        await this.semantic!.upsert(
+                          crypto.randomUUID(),
+                          body.message,
+                          { agent: config.name, thread: threadId, role: 'user' },
+                          semanticNamespace,
+                        );
                         // Index assistant responses. v5+ response messages
                         // carry content as a parts ARRAY, never a bare
                         // string — string-matching indexes nothing.
                         for (const msg of responseMessages) {
                           const text = assistantMessageText(msg);
                           if (text) {
-                            await this.semantic!.upsert(crypto.randomUUID(), text, {
-                              agent: config.name,
-                              thread: threadId,
-                              role: 'assistant',
-                            });
+                            await this.semantic!.upsert(
+                              crypto.randomUUID(),
+                              text,
+                              { agent: config.name, thread: threadId, role: 'assistant' },
+                              semanticNamespace,
+                            );
                           }
                         }
                       },
@@ -857,40 +875,58 @@ export function createAgent(config: AgentConfig) {
   // Hono app for HTTP routing
   const app = new Hono();
 
-  app.post('/chat', async (c) => {
-    const env = c.env as Record<string, DurableObjectNamespace>;
-    const ns = env[binding];
+  /**
+   * The agent DO for a thread, and the request to send it, or the response
+   * that refuses it. Tenancy is resolved here in the Worker, the trust
+   * boundary: the DO only ever sees the tenant this resolved.
+   */
+  const routeToThread = async (
+    request: Request,
+    env: Record<string, unknown>,
+    threadId: string,
+    init: { url?: string; method?: string; body?: BodyInit | null } = {},
+  ): Promise<{ stub: DurableObjectStub; request: Request } | Response> => {
+    const ns = env[binding] as DurableObjectNamespace | undefined;
     if (!ns) {
-      return c.json({ error: `Missing Durable Object binding: "${binding}"` }, 500);
+      return Response.json({ error: `Missing Durable Object binding: "${binding}"` }, { status: 500 });
     }
+    let tenantId: string | undefined;
+    if (config.resolveTenant) {
+      tenantId = (await config.resolveTenant(request, env)) ?? undefined;
+      if (!tenantId) return Response.json({ error: 'Tenant not resolved' }, { status: 403 });
+    }
+    const stub = ns.get(ns.idFromName(agentObjectName(threadId, tenantId)));
+    return { stub, request: forwardToAgent(request, { ...init, threadId, tenantId }) };
+  };
+
+  const send = async (
+    routed: { stub: DurableObjectStub; request: Request } | Response,
+  ): Promise<Response> => (routed instanceof Response ? routed : routed.stub.fetch(routed.request));
+
+  app.post('/chat', async (c) => {
     const threadId = c.req.header('x-thread-id') ?? 'default';
-    const id = ns.idFromName(threadId);
-    const stub = ns.get(id);
-    return stub.fetch(c.req.raw);
+    return send(await routeToThread(c.req.raw, c.env as Record<string, unknown>, threadId));
   });
 
   app.get('/history', async (c) => {
-    const env = c.env as Record<string, DurableObjectNamespace>;
-    const ns = env[binding];
-    if (!ns) {
-      return c.json({ error: `Missing Durable Object binding: "${binding}"` }, 500);
-    }
     const threadId = c.req.query('threadId') ?? 'default';
-    const id = ns.idFromName(threadId);
-    const stub = ns.get(id);
-    return stub.fetch(new Request('https://do/history'));
+    return send(
+      await routeToThread(c.req.raw, c.env as Record<string, unknown>, threadId, {
+        url: 'https://do/history',
+        method: 'GET',
+      }),
+    );
   });
 
   app.delete('/history', async (c) => {
-    const env = c.env as Record<string, DurableObjectNamespace>;
-    const ns = env[binding];
-    if (!ns) {
-      return c.json({ error: `Missing Durable Object binding: "${binding}"` }, 500);
-    }
     const threadId = c.req.query('threadId') ?? 'default';
-    const id = ns.idFromName(threadId);
-    const stub = ns.get(id);
-    return stub.fetch(new Request('https://do/history', { method: 'DELETE' }));
+    return send(
+      await routeToThread(c.req.raw, c.env as Record<string, unknown>, threadId, {
+        url: 'https://do/history',
+        method: 'DELETE',
+        body: null,
+      }),
+    );
   });
 
   /**
@@ -929,19 +965,13 @@ export function createAgent(config: AgentConfig) {
       return c.json({ error: 'Unauthorized' }, 401);
     }
 
-    const env = c.env as Record<string, DurableObjectNamespace>;
-    const ns = env[binding];
-    if (!ns) {
-      return c.json({ error: `Missing Durable Object binding: "${binding}"` }, 500);
-    }
     const threadId = c.req.header('x-thread-id') ?? c.req.query('threadId') ?? 'default';
-    const id = ns.idFromName(threadId);
-    const stub = ns.get(id);
-    return stub.fetch(
-      new Request('https://do/mcp', {
+    const body = await c.req.text();
+    return send(
+      await routeToThread(c.req.raw, c.env as Record<string, unknown>, threadId, {
+        url: 'https://do/mcp',
         method: 'POST',
-        body: await c.req.text(),
-        headers: { 'content-type': 'application/json' },
+        body,
       }),
     );
   });

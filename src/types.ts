@@ -3,6 +3,7 @@ import type { ObservabilityConfig } from './observability.js';
 import type { AiGatewayConfig } from './providers.js';
 import type { GraphMemory } from './graph.js';
 import type { RecursiveMemory } from './recursive.js';
+import type { TenantResolver } from './tenancy.js';
 
 /** Context passed as second argument to tool handlers. */
 export interface ToolContext {
@@ -12,6 +13,10 @@ export interface ToolContext {
   recursive?: RecursiveMemory;
   /** Raw Worker env — use sparingly; prefer typed bindings. */
   env?: Record<string, unknown>;
+  /** The tenant `resolveTenant` gave this turn; undefined without tenancy. Scope any lookup by it. */
+  tenantId?: string;
+  /** The conversation thread this turn belongs to. */
+  threadId?: string;
 }
 
 export interface ToolDefinition<T extends z.ZodType = z.ZodType> {
@@ -43,6 +48,13 @@ export interface SemanticConfig {
   aiBinding?: string;
   /** Number of semantic results to inject. Defaults to 3. */
   topK?: number;
+  /**
+   * Workers AI embedding model. Its output dimensions must match the index's.
+   * Defaults to `@cf/baai/bge-base-en-v1.5` (768 dimensions).
+   */
+  model?: string;
+  /** Results scoring at or below this are not injected. Defaults to 0.7. */
+  minScore?: number;
 }
 
 export interface GraphConfig {
@@ -156,6 +168,18 @@ export interface AgentConfig {
   tools?: ToolDefinition[];
   /** Durable Object binding name in wrangler.toml. Defaults to "AGENT". */
   binding?: string;
+  /**
+   * Resolve the tenant (business, org, account) a request belongs to, from
+   * whatever your Worker trusts: a verified session, an API key, the called
+   * number. Runs in the Worker on every route; never read it from a header
+   * the client controls unless something upstream has verified it.
+   *
+   * With a resolver set, each thread's Durable Object is per tenant, semantic
+   * memory is stored and searched in that tenant's Vectorize namespace, and a
+   * request it resolves to nothing is refused with 403. Without one, semantic
+   * memory is scoped to the agent's own namespace.
+   */
+  resolveTenant?: TenantResolver;
   /** Max tool-call loop iterations. Defaults to 10. */
   maxSteps?: number;
   /**

@@ -2,7 +2,9 @@ export { createAgent } from './agent.js';
 export { tool } from './tool.js';
 export { EpisodicMemory } from './episodic.js';
 export { SemanticMemory } from './semantic.js';
-export type { SemanticResult } from './semantic.js';
+export type { SemanticResult, SemanticMemoryOptions } from './semantic.js';
+export { TENANT_HEADER, agentObjectName, vectorNamespace } from './tenancy.js';
+export type { TenantResolver } from './tenancy.js';
 export { GraphMemory } from './graph.js';
 export type {
   GraphNode,
