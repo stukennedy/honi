@@ -421,19 +421,29 @@ describe('review fixes: every memory and tool path is tenant scoped', () => {
     expect(await requests[0].json()).toEqual({ org: 'acme' });
   });
 
-  it('can also search pre-namespace vectors while an agent without tenancy migrates', async () => {
+  it('keeps the 1.0 unscoped index when scope is unscoped, with one query and no namespace', async () => {
     const { ai } = fakeAi();
     const vec = fakeVectorize([{ score: 0.9, metadata: { text: 'old fact' } }]);
     const agent = createAgent({
       name: 'support',
       model: 'google/gemini-3.5-flash-lite',
-      memory: { semantic: { enabled: true, includeUnscoped: true } },
+      memory: { semantic: { enabled: true, scope: 'unscoped' } },
     });
     const state = { storage: fakeStorage(), waitUntil: () => {} } as unknown as DurableObjectState;
     const instance = new agent.DurableObject(state, { AI: ai, VECTORIZE: vec.index });
     await (await instance.fetch(doRequest({ thread: 't1' }))).text();
-    expect(vec.queries.map((q) => q.namespace)).toEqual(['agent:support', undefined]);
-    expect(vec.queries[1].filter).toEqual({ agent: 'support' });
+    expect(vec.queries.map((q) => q.namespace)).toEqual([undefined]);
+  });
+
+  it('refuses scope unscoped together with resolveTenant', () => {
+    expect(() =>
+      createAgent({
+        name: 'support',
+        model: 'm',
+        memory: { semantic: { enabled: true, scope: 'unscoped' } },
+        resolveTenant: () => 'acme',
+      }),
+    ).toThrow(/unscoped/);
   });
 });
 
@@ -444,7 +454,7 @@ describe('review fixes: part 2', () => {
     const agent = createAgent({
       name: 'support',
       model: 'google/gemini-3.5-flash-lite',
-      memory: { semantic: { enabled: true, includeUnscoped: true } },
+      memory: { semantic: { enabled: true, scope: 'unscoped' } },
     });
     const state = { storage: fakeStorage(), waitUntil: () => {} } as unknown as DurableObjectState;
     const instance = new agent.DurableObject(state, { AI: ai, VECTORIZE: vec.index });
@@ -484,5 +494,35 @@ describe('review fixes: part 2', () => {
       )
     ).text();
     expect(urls[0]).toContain('/graphs/catalogue/');
+  });
+});
+
+describe('review fixes: full review 2', () => {
+  it('refuses a thread id shaped like a tenant object name when no tenant is set', async () => {
+    const { ns, names } = fakeNamespace();
+    const agent = createAgent({ name: 'support', model: 'm' });
+    const response = await agent.fetch(
+      new Request(`https://w/history?threadId=${encodeURIComponent(agentObjectName('default', 'acme'))}`),
+      { AGENT: ns } as never,
+      {} as ExecutionContext,
+    );
+    expect(response.status).toBe(400);
+    expect(names).toEqual([]);
+  });
+
+  it('lets a resolver read the JSON body of /chat, and still forwards it', async () => {
+    const { ns, requests } = fakeNamespace();
+    const agent = createAgent({
+      name: 'support',
+      model: 'm',
+      resolveTenant: async (r) => ((await r.json()) as { tenant: string }).tenant,
+    });
+    const response = await agent.fetch(
+      new Request('https://w/chat', { method: 'POST', body: JSON.stringify({ tenant: 'acme', message: 'Hi' }) }),
+      { AGENT: ns } as never,
+      {} as ExecutionContext,
+    );
+    expect(response.status).toBe(200);
+    expect(await requests[0].json()).toEqual({ tenant: 'acme', message: 'Hi' });
   });
 });

@@ -14,13 +14,14 @@ import { resolveModel } from './providers.js';
 import { ThreadMemory } from './memory.js';
 import { EpisodicMemory } from './episodic.js';
 import { SemanticMemory } from './semantic.js';
-import { TURN_CONTEXT_NOTE, defuseContextMarkers, gatherContext } from './context.js';
+import { TURN_CONTEXT_NOTE, defuseContextMarkers, defuseUserMessage, gatherContext } from './context.js';
 import {
   TENANT_HEADER,
   THREAD_HEADER,
   agentObjectName,
   decodeHeaderId,
   forwardToAgent,
+  isReservedThreadId,
   scopedThreadKey,
   vectorNamespace,
 } from './tenancy.js';
@@ -205,6 +206,10 @@ function toClonableError(error: unknown): unknown {
 
 export function createAgent(config: AgentConfig) {
   const binding = config.binding ?? 'AGENT';
+  if (config.memory?.semantic?.scope === 'unscoped' && config.resolveTenant) {
+    throw new Error('[honi] semantic.scope "unscoped" cannot be combined with resolveTenant: it would share memory across tenants.');
+  }
+  const legacyUnscopedSemantic = config.memory?.semantic?.scope === 'unscoped';
   const maxSteps = config.maxSteps ?? 10;
 
   class AgentDO implements DurableObject {
@@ -309,6 +314,12 @@ export function createAgent(config: AgentConfig) {
         new URL(request.url).searchParams.get('threadId') ??
         'default';
       const tenantId = decodeHeaderId(request.headers.get(TENANT_HEADER));
+      if (tenantId === undefined && isReservedThreadId(threadId)) {
+        return new Response(JSON.stringify({ error: 'Reserved thread id' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       const threadKey = scopedThreadKey(threadId, tenantId);
       const graph =
         tenantId === undefined || !this.graph || !this.graphOptions || config.memory?.graph?.tenantGraphs === 'shared'
@@ -421,9 +432,10 @@ export function createAgent(config: AgentConfig) {
           tenantId,
           threadId,
         };
-        const semanticNamespace = this.semantic
-          ? await vectorNamespace(config.name, tenantId)
-          : undefined;
+        const semanticNamespace =
+          !this.semantic || (legacyUnscopedSemantic && tenantId === undefined)
+            ? undefined
+            : await vectorNamespace(config.name, tenantId);
         const toolRuntime = config.tools?.length
           ? await measurePhase(
               collector,
@@ -501,12 +513,7 @@ export function createAgent(config: AgentConfig) {
               threadId,
               metadata: { phase: 'memory.semantic.search', topK },
             },
-            async () => {
-              const scoped = await this.semantic!.search(body.message, topK, undefined, semanticNamespace);
-              if (!config.memory?.semantic?.includeUnscoped || tenantId !== undefined) return scoped;
-              const legacy = await this.semantic!.search(body.message, topK, { agent: config.name });
-              return [...scoped, ...legacy].sort((a, b) => b.score - a.score).slice(0, topK);
-            },
+            () => this.semantic!.search(body.message, topK, undefined, semanticNamespace),
           );
           if (results.length > 0) {
             const contextLines = results.map(
@@ -602,6 +609,7 @@ export function createAgent(config: AgentConfig) {
           }
         }
 
+        const hasTurnContext = config.context?.some((p) => (p.placement ?? 'turn') === 'turn') ?? false;
         let turnContext = '';
         if (contextPromise) {
           const gathered = await contextPromise;
@@ -627,7 +635,7 @@ export function createAgent(config: AgentConfig) {
               },
             });
           }
-          if (config.context!.some((p) => (p.placement ?? 'turn') === 'turn')) {
+          if (hasTurnContext) {
             systemPrompt = systemPrompt ? `${systemPrompt}\n\n${TURN_CONTEXT_NOTE}` : TURN_CONTEXT_NOTE;
           }
           if (gathered.system) systemPrompt = systemPrompt ? `${systemPrompt}\n\n${gathered.system}` : gathered.system;
@@ -648,10 +656,8 @@ export function createAgent(config: AgentConfig) {
           () =>
             buildPrompt({
               systemPrompt,
-              history,
-              message: config.context?.some((p) => (p.placement ?? 'turn') === 'turn')
-                ? defuseContextMarkers(body.message)
-                : body.message,
+              history: hasTurnContext ? history.map(defuseUserMessage) : history,
+              message: hasTurnContext ? defuseContextMarkers(body.message) : body.message,
               turnContext,
               cache: config.cache,
             }),
@@ -967,8 +973,10 @@ export function createAgent(config: AgentConfig) {
     }
     let tenantId: string | undefined;
     if (config.resolveTenant) {
-      tenantId = (await config.resolveTenant(request, env)) ?? undefined;
+      tenantId = (await config.resolveTenant(request.clone() as Request, env)) ?? undefined;
       if (!tenantId) return Response.json({ error: 'Tenant not resolved' }, { status: 403 });
+    } else if (isReservedThreadId(threadId)) {
+      return Response.json({ error: 'Reserved thread id' }, { status: 400 });
     }
     const stub = ns.get(ns.idFromName(agentObjectName(threadId, tenantId)));
     return { stub, request: forwardToAgent(request, { ...init, threadId, tenantId }) };
@@ -1056,7 +1064,7 @@ export function createAgent(config: AgentConfig) {
     if (mcpUnauthorized(c.env as Record<string, unknown>, c.req.header('Authorization') ?? '')) {
       return c.json({ error: 'Unauthorized' }, 401);
     }
-    if (config.resolveTenant && !(await config.resolveTenant(c.req.raw, c.env as Record<string, unknown>))) {
+    if (config.resolveTenant && !(await config.resolveTenant(c.req.raw.clone() as Request, c.env as Record<string, unknown>))) {
       return c.json({ error: 'Tenant not resolved' }, 403);
     }
     const mcpServer = createMcpServer(config.tools ?? []);

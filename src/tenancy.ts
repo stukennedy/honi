@@ -49,6 +49,15 @@ export function agentObjectName(threadId: string, tenantId?: string): string {
   return tenantId === undefined ? threadId : JSON.stringify(['tenant', tenantId, threadId]);
 }
 
+/**
+ * Thread ids shaped like a tenant object name. Refused when no tenant is
+ * set, so a caller cannot choose a thread id that addresses a tenant's
+ * object or episodic rows.
+ */
+export function isReservedThreadId(threadId: string): boolean {
+  return threadId.startsWith('["tenant",');
+}
+
 const VECTORIZE_NAMESPACE_MAX_BYTES = 64;
 
 /**

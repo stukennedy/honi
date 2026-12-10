@@ -1,3 +1,4 @@
+import type { ModelMessage } from 'ai';
 import type { ContextProvider, ContextRequest } from './types.js';
 
 export interface ContextOutcome {
@@ -37,6 +38,22 @@ export function formatContextBlock(name: string, text: string, nonce?: string): 
  */
 export function defuseContextMarkers(message: string): string {
   return message.replace(/\[((?:End of )?[^\]\n]*#[0-9a-fA-F]+)\]/g, '($1)');
+}
+
+/**
+ * The same for stored user messages: the user's earlier words come back in
+ * history on every later turn. Deterministic, so the cached history prefix
+ * is unchanged from turn to turn.
+ */
+export function defuseUserMessage(message: ModelMessage): ModelMessage {
+  if (message.role !== 'user') return message;
+  if (typeof message.content === 'string') return { ...message, content: defuseContextMarkers(message.content) };
+  return {
+    ...message,
+    content: message.content.map((part) =>
+      part.type === 'text' ? { ...part, text: defuseContextMarkers(part.text) } : part,
+    ),
+  };
 }
 
 /** A per-turn marker id: a stored document cannot forge the end of its own block. */

@@ -38,9 +38,9 @@ context-provider hook, and a per-tenant knowledge base.
   - A document turns `ready` only once Vectorize returns all of the
     document's vectors.
   - Comes with a client and a context provider.
-- **`semantic.model`, `semantic.minScore` and `semantic.includeUnscoped`.**
-  Embedding model, score threshold, and a transition aid for vectors written
-  before namespacing.
+- **`semantic.model`, `semantic.minScore` and `semantic.scope`.** Embedding
+  model, score threshold, and `scope: 'unscoped'` to keep the 1.0
+  behaviour.
 
 ### Fixed
 
@@ -51,8 +51,12 @@ context-provider hook, and a per-tenant knowledge base.
 ### Upgrading
 
 - **Semantic memory.** Existing vectors sit in the default namespace and are no
-  longer searched. Set `semantic.includeUnscoped: true` while you migrate; it
-  also needs a metadata index on `agent`.
+  longer searched. An index holding one agent's memory can keep the old
+  behaviour with `semantic.scope: 'unscoped'`; an index shared by several
+  agents should start fresh in the new namespaces, since its old vectors were
+  readable by every agent.
+- **Thread ids.** Without `resolveTenant`, thread ids starting `["tenant",`
+  are refused.
 - **Thread history and graphs.** Turning on `resolveTenant` moves every thread
   to a new Durable Object name and every episodic row to a new thread key, and
   gives each tenant its own graph (`graph.tenantGraphs: 'shared'` keeps one

@@ -213,7 +213,7 @@ export class KnowledgeStore {
     const max = this.options.maxDocumentChars ?? 1_000_000;
     if (!input.id) throw new Error('Document id is required');
     if (input.text.length > max) throw new Error(`Document is ${input.text.length} characters; the limit is ${max}`);
-    const hash = await sha256Hex(`${input.name}\u0000${input.text}`);
+    const hash = await sha256Hex(JSON.stringify([input.name, input.text]));
     const docKey = await this.docKey(input.id);
     const chunks = chunkText(input.text, this.options.chunk);
     const now = Date.now();
@@ -278,6 +278,29 @@ export class KnowledgeStore {
    * under the same id never reuses a version number, or a vector id.
    * With `expectedVersion`, a replayed delete cannot remove a later upload.
    */
+  /**
+   * Queues every live chunk's vector again: for documents stored before
+   * vectors were configured, or after moving to a new index or model.
+   * Documents read `indexing` until the new vectors can be read back.
+   */
+  reindexVectors(): { queued: number } {
+    if (!this.hasVectors) return { queued: 0 };
+    return this.storage.transactionSync(() => {
+      this.sql.exec(
+        `INSERT INTO knowledge_vector_outbox (vector_id, op)
+         SELECT c.vector_id, 'upsert' FROM knowledge_chunks c
+         JOIN knowledge_documents d ON d.id = c.doc_id AND d.version = c.version AND d.status != 'deleted'
+         WHERE true
+         ON CONFLICT (vector_id) DO UPDATE SET op = 'upsert', attempts = 0, last_error = NULL`,
+      );
+      this.sql.exec(
+        `UPDATE knowledge_documents SET status = 'indexing', vectors_submitted_at = NULL, vectors_verified = 0
+         WHERE status != 'deleted' AND chunk_count > 0`,
+      );
+      return { queued: this.pendingVectorWrites() };
+    });
+  }
+
   deleteDocument(id: string, options: { expectedVersion?: number } = {}): { removed: boolean; version?: number } {
     return this.storage.transactionSync(() => {
       const existing = this.sql
@@ -320,8 +343,8 @@ export class KnowledgeStore {
    */
   async search(query: string, options: KnowledgeSearchOptions = {}): Promise<KnowledgeHit[]> {
     const limit = options.limit ?? 3;
-    const keyword = this.keywordSearch(query);
     const vector = this.hasVectors ? await this.vectorSearch(query, options.vectorTimeoutMs) : [];
+    const keyword = this.keywordSearch(query);
 
     const merged = new Map<string, KnowledgeHit>();
     const add = (rows: ChunkRow[], source: 'keyword' | 'vector') => {
@@ -462,8 +485,8 @@ export class KnowledgeStore {
 
   private async embed(texts: string[]): Promise<number[][]> {
     const vectors = this.options.vectors!;
-    const run = vectors.ai.run as (model: string, inputs: unknown) => Promise<unknown>;
-    const result = await run(vectors.model ?? DEFAULT_KNOWLEDGE_EMBEDDING_MODEL, { text: texts });
+    const ai = vectors.ai as unknown as { run(model: string, inputs: unknown): Promise<unknown> };
+    const result = await ai.run(vectors.model ?? DEFAULT_KNOWLEDGE_EMBEDDING_MODEL, { text: texts });
     return (result as { data: number[][] }).data;
   }
 
@@ -483,7 +506,7 @@ export class KnowledgeStore {
         this.clearOutbox(deletes, 'delete');
         deleted = deletes.length;
       } catch (error) {
-        this.recordFailure(deletes, error);
+        this.recordFailure(deletes, 'delete', error);
       }
     }
 
@@ -505,7 +528,7 @@ export class KnowledgeStore {
         this.clearOutbox(ids, 'upsert');
         upserted += batch.length;
       } catch (error) {
-        this.recordFailure(ids, error);
+        this.recordFailure(ids, 'upsert', error);
       }
     }
 
@@ -612,14 +635,15 @@ export class KnowledgeStore {
     });
   }
 
-  private recordFailure(ids: string[], error: unknown): void {
+  private recordFailure(ids: string[], op: 'upsert' | 'delete', error: unknown): void {
     const message = error instanceof Error ? error.message : String(error);
     this.storage.transactionSync(() => {
       for (const id of ids) {
         this.sql.exec(
-          'UPDATE knowledge_vector_outbox SET attempts = attempts + 1, last_error = ? WHERE vector_id = ?',
+          'UPDATE knowledge_vector_outbox SET attempts = attempts + 1, last_error = ? WHERE vector_id = ? AND op = ?',
           message.slice(0, 500),
           id,
+          op,
         );
       }
     });

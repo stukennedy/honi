@@ -89,13 +89,16 @@ export interface SemanticConfig {
   /** Results scoring at or below this are not injected. Defaults to 0.7. */
   minScore?: number;
   /**
-   * Also search vectors written before honidev scoped semantic memory to a
-   * namespace (they sit in the index's default namespace), filtered to this
-   * agent's `agent` metadata. Needs a metadata index on `agent`. A
-   * transition aid for agents without `resolveTenant`; ignored when one is
-   * set, since unscoped vectors carry no tenant.
+   * `namespaced` (default): vectors are written to and searched in one
+   * namespace, the tenant's or `agent:<name>`.
+   * `unscoped`: the 1.0 behaviour, with no namespace on writes or searches,
+   * so an index's existing vectors keep being found after an upgrade. Every
+   * agent and thread sharing the index can then see one another's memory.
+   * Use it only for an index that holds one agent's data. It cannot be
+   * combined with `resolveTenant`, and a call that carries a tenant id is
+   * still namespaced.
    */
-  includeUnscoped?: boolean;
+  scope?: 'namespaced' | 'unscoped';
 }
 
 export interface GraphConfig {

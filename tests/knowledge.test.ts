@@ -412,3 +412,75 @@ describe('review fixes: bounded readiness checks', () => {
     expect(reads).toBe(Math.ceil(450 / 20));
   });
 });
+
+describe('review fixes: full review 2', () => {
+  it('calls the AI binding as a method, keeping its receiver', async () => {
+    const vec = fakeVectorIndex();
+    class ReceiverAi {
+      #model = 'ok';
+      async run(_m: string, inputs: { text: string[] }) {
+        if (this.#model !== 'ok') throw new Error('lost receiver');
+        return { data: inputs.text.map(() => [1, 0]) };
+      }
+    }
+    const store = new KnowledgeStore(sqliteStorage(), {
+      vectors: { index: vec.index, ai: new ReceiverAi() as unknown as Ai, namespace: 'tenant:acme' },
+    });
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    expect((await store.syncVectors()).pending).toBe(0);
+  });
+
+  it('treats a name and text that share a separator as a change', async () => {
+    const store = new KnowledgeStore(sqliteStorage());
+    await store.putDocument({ id: 'faq', name: 'FAQ\u0000Closed', text: 'Open' });
+    const next = await store.putDocument({ id: 'faq', name: 'FAQ', text: 'Closed\u0000Open', expectedVersion: 1 });
+    expect(next.version).toBe(2);
+  });
+
+  it('does not return keyword hits from a document deleted while the vector search ran', async () => {
+    let release!: () => void;
+    const { store, vec } = vectorStore({ gate: () => new Promise<void>((r) => (release = r)) });
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    const searching = store.search('parking');
+    await new Promise((r) => setTimeout(r, 0));
+    store.deleteDocument('faq');
+    release();
+    expect(await searching).toEqual([]);
+    expect(vec.stored.size).toBe(0);
+  });
+
+  it('a failed upsert does not count against delete rows queued during it', async () => {
+    let release!: () => void;
+    const { store, storage, vec } = vectorStore({ gate: () => new Promise<void>((r) => (release = r)) });
+    vec.raw.upsert = async () => {
+      throw new Error('down');
+    };
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    const syncing = store.syncVectors();
+    await new Promise((r) => setTimeout(r, 0));
+    store.deleteDocument('faq');
+    release();
+    await syncing;
+    const rows = storage.db
+      .query("SELECT attempts FROM knowledge_vector_outbox WHERE op = 'delete'")
+      .all() as Array<{ attempts: number }>;
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.attempts === 0)).toBe(true);
+  });
+});
+
+describe('reindexVectors', () => {
+  it('embeds documents stored before vectors were configured', async () => {
+    const storage = sqliteStorage();
+    await new KnowledgeStore(storage).putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    const vec = fakeVectorIndex();
+    const store = new KnowledgeStore(storage, {
+      vectors: { index: vec.index, ai: fakeAi() as unknown as Ai, namespace: 'tenant:acme' },
+    });
+    expect(store.reindexVectors().queued).toBe(2);
+    expect(store.getDocument('faq')?.status).toBe('indexing');
+    await store.syncVectors();
+    expect(vec.stored.size).toBe(2);
+    expect(store.getDocument('faq')?.status).toBe('ready');
+  });
+});

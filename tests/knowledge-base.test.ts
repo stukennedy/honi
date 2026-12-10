@@ -213,7 +213,7 @@ describe('review fixes: alarm back-off', () => {
     expect(retryAt).toBeGreaterThan(Date.now() + 20_000);
     alarms.delete(name);
     await kb.client(env).listDocuments('acme');
-    expect(alarms.has(name)).toBe(false);
+    expect(alarms.get(name)!).toBeGreaterThan(Date.now() + 20_000);
   });
 });
 
@@ -245,5 +245,32 @@ describe('review fixes: reads during the first sync', () => {
     release();
     await running;
     expect(alarms.get(name)!).toBeGreaterThan(Date.now() + 20_000);
+  });
+});
+
+describe('review fixes: lost alarm after failures', () => {
+  it('a read re-arms failed work whose alarm the platform gave up on, after the retry delay', async () => {
+    const env: Record<string, unknown> = {
+      AI: { run: async (_m: string, i: { text: string[] }) => ({ data: i.text.map(() => [1, 0]) }) },
+      KNOWLEDGE_VECTORS: {
+        upsert: async () => {
+          throw new Error('down');
+        },
+        deleteByIds: async () => ({}),
+        query: async () => ({ matches: [] }),
+      },
+    };
+    const kb = createKnowledgeBase({ vectorize: {}, syncRetryMs: 30_000 });
+    const { ns, objects, alarms } = namespaceOf(kb, env);
+    env.KNOWLEDGE = ns;
+    await kb.client(env).putDocument('acme', DOC);
+    const name = JSON.stringify(['knowledge', 'acme']);
+    alarms.delete(name);
+    await objects.get(name)!.alarm();
+    alarms.delete(name);
+    await kb.client(env).listDocuments('acme');
+    const at = alarms.get(name);
+    expect(at).toBeDefined();
+    expect(at!).toBeGreaterThan(Date.now() + 20_000);
   });
 });

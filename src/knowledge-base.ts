@@ -51,6 +51,8 @@ export interface KnowledgeClient {
     options?: { expectedVersion?: number },
   ): Promise<{ removed: boolean; version?: number }>;
   listDocuments(tenantId: string): Promise<KnowledgeDocument[]>;
+  /** Re-embeds every live document, e.g. after vectors were first configured or the index or model changed. */
+  reindex(tenantId: string): Promise<{ queued: number }>;
   search(
     tenantId: string,
     query: string,
@@ -180,6 +182,11 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
           await this.wakeNow(store);
           return json(result);
         }
+        if (request.method === 'POST' && url.pathname === '/reindex') {
+          const result = store.reindexVectors();
+          await this.wakeNow(store);
+          return json(result);
+        }
         if (request.method === 'POST' && url.pathname === '/search') {
           const body = (await request.json()) as { query?: string } & KnowledgeSearchOptions;
           if (typeof body.query !== 'string') return json({ error: '`query` is required' }, 400);
@@ -206,12 +213,20 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
         .exec<{ value: string }>("SELECT value FROM knowledge_meta WHERE key = 'tenant'")
         .toArray()[0]?.value;
       if (tenant === undefined) return;
-      const store = await this.storeFor(tenant);
-      const result = await store.syncVectors();
-      if (store.freshVectorWrites() > 0) await this.scheduleSync(store, 0);
-      else if (result.pending > 0) await this.scheduleSync(store, config.syncRetryMs ?? 30_000);
-      else if (result.awaitingIndex > 0) await this.scheduleSync(store, APPLY_POLL_MS);
+      this.alarmRunning = true;
+      try {
+        const store = await this.storeFor(tenant);
+        const result = await store.syncVectors();
+        if (store.freshVectorWrites() > 0) await this.scheduleSync(store, 0);
+        else if (result.pending > 0) await this.scheduleSync(store, config.syncRetryMs ?? 30_000);
+        else if (result.awaitingIndex > 0) await this.scheduleSync(store, APPLY_POLL_MS);
+      } finally {
+        this.alarmRunning = false;
+      }
     }
+
+    /** @internal */
+    alarmRunning = false;
 
     /** @internal */
     async scheduleSync(store: KnowledgeStore, delayMs: number): Promise<void> {
@@ -233,13 +248,20 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
     }
 
     /**
-     * A last resort for never-tried writes whose wakeup was lost. Rows that
-     * already failed keep the alarm's back-off: reads do not shorten it.
+     * A last resort for work whose wakeup was lost, for example after the
+     * platform gave up retrying a failing alarm. An existing alarm is left
+     * alone, so reads never shorten a back-off; failed rows wait the retry
+     * delay again rather than running at once.
      */
     /** @internal */
     async ensureSyncScheduled(store: KnowledgeStore): Promise<void> {
-      if (!store.hasVectors || store.isSyncing || store.freshVectorWrites() === 0) return;
-      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now());
+      if (!store.hasVectors || store.isSyncing || this.alarmRunning) return;
+      const fresh = store.freshVectorWrites() > 0;
+      const pending = fresh || store.pendingVectorWrites() > 0;
+      if (!pending && store.awaitingIndex() === 0) return;
+      if ((await this.ctx.storage.getAlarm()) !== null) return;
+      const delay = fresh ? 0 : pending ? (config.syncRetryMs ?? 30_000) : APPLY_POLL_MS;
+      await this.ctx.storage.setAlarm(Date.now() + delay);
     }
   }
 
@@ -280,6 +302,7 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
       }),
     listDocuments: async (tenantId) =>
       (await call<{ documents: KnowledgeDocument[] }>(env, tenantId, '/documents', { method: 'GET' })).documents,
+    reindex: (tenantId) => call(env, tenantId, '/reindex', { method: 'POST' }),
     search: async (tenantId, query, options = {}) =>
       (
         await call<{ hits: KnowledgeHit[] }>(env, tenantId, '/search', {

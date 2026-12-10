@@ -251,8 +251,13 @@ a new index.
 
 Without a resolver, semantic memory is scoped to the agent's own namespace
 (`agent:<name>`). Vectors written by earlier versions sit in the default
-namespace. Set `semantic.includeUnscoped: true` (with a metadata index on
-`agent`) to keep finding them while you migrate.
+namespace and are not found there. An index that only ever held one agent's
+memory can keep the 1.0 behaviour with `semantic.scope: 'unscoped'`: no
+namespace on writes or searches, so every thread sees every other thread's
+memory, as before. It cannot be combined with `resolveTenant`.
+
+Without a resolver, thread ids starting `["tenant",` are refused (400): they
+are the object names tenant threads use.
 
 ### Context providers
 
@@ -286,7 +291,9 @@ SQLite-backed Durable Object.
   chunks and an FTS5 index. SQLite is the source of truth.
 - **Vectors.** With `vectorize` configured, chunk vectors are mirrored into the
   tenant's namespace in a Vectorize index of their own. The index can be
-  rebuilt from SQLite at any time.
+  rebuilt from SQLite at any time: `kb.client(env).reindex(tenantId)`
+  re-embeds every live document, for example after adding `vectorize` to a
+  knowledge base that ran without it, or moving to a new index or model.
 - **Search.** Keyword and vector ranks are merged by reciprocal rank. If the
   vector half misses its deadline, the keyword hits come back alone.
 
