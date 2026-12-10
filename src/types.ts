@@ -32,6 +32,38 @@ export interface ToolDefinition<T extends z.ZodType = z.ZodType> {
   ) => unknown | Promise<unknown>;
 }
 
+export interface ContextRequest {
+  /** The user's message for this turn. */
+  message: string;
+  threadId: string;
+  /** The tenant `resolveTenant` gave this turn; undefined without tenancy. */
+  tenantId?: string;
+  env: Record<string, unknown>;
+  /** Aborted when the provider's `timeoutMs` passes; its result is then ignored. */
+  signal: AbortSignal;
+}
+
+export interface ContextProvider {
+  /** Labels the block in the prompt and in telemetry. */
+  name: string;
+  /**
+   * `turn` (default): placed in this turn's user message, ahead of what the
+   * user said, and never persisted. Right for retrieved passages: the cached
+   * system prompt and history prefix stay byte-identical across turns.
+   *
+   * `system`: appended to the system prompt. Right for content that is the
+   * same on every turn of a tenant, such as a business brief; anything that
+   * varies per turn here defeats the system-prompt cache.
+   */
+  placement?: 'turn' | 'system';
+  /**
+   * How long the turn waits for this provider. Past it the turn goes ahead
+   * without the block. Unset means the turn waits for it.
+   */
+  timeoutMs?: number;
+  provide(request: ContextRequest): Promise<string | null | undefined> | string | null | undefined;
+}
+
 export interface EpisodicConfig {
   enabled: boolean;
   /** D1Database binding name in wrangler.toml. Defaults to "DB". */
@@ -180,6 +212,12 @@ export interface AgentConfig {
    * memory is scoped to the agent's own namespace.
    */
   resolveTenant?: TenantResolver;
+  /**
+   * Context gathered before every model call: a tenant's brief, retrieved
+   * documents, account state. Providers run in parallel; one that throws or
+   * passes its `timeoutMs` is left out of the turn, which still runs.
+   */
+  context?: ContextProvider[];
   /** Max tool-call loop iterations. Defaults to 10. */
   maxSteps?: number;
   /**

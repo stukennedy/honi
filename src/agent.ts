@@ -14,6 +14,7 @@ import { resolveModel } from './providers.js';
 import { ThreadMemory } from './memory.js';
 import { EpisodicMemory } from './episodic.js';
 import { SemanticMemory } from './semantic.js';
+import { gatherContext } from './context.js';
 import { TENANT_HEADER, agentObjectName, forwardToAgent, vectorNamespace } from './tenancy.js';
 import { GraphMemory } from './graph.js';
 import { RecursiveMemory } from './recursive.js';
@@ -58,11 +59,22 @@ export function buildPrompt(input: {
   systemPrompt: string;
   history: ModelMessage[];
   message: string;
+  /** Per-turn context, sent ahead of the message in the same user turn and never persisted. */
+  turnContext?: string;
   cache: AgentConfig['cache'];
 }): { messages: ModelMessage[]; system: string | SystemModelMessage | undefined } {
   const cache = resolveCache(input.cache);
 
-  const turn: ModelMessage[] = [...input.history, { role: 'user' as const, content: input.message }];
+  const userMessage: ModelMessage = input.turnContext
+    ? {
+        role: 'user' as const,
+        content: [
+          { type: 'text' as const, text: input.turnContext },
+          { type: 'text' as const, text: input.message },
+        ],
+      }
+    : { role: 'user' as const, content: input.message };
+  const turn: ModelMessage[] = [...input.history, userMessage];
 
   // Breakpoint 2 — the conversation prefix up to, but NOT including, this
   // turn's user message. Marking the last message of `history` is what makes
@@ -420,6 +432,11 @@ export function createAgent(config: AgentConfig) {
           : undefined;
         const tools = toolRuntime?.tools;
 
+        const contextStartedAt = Date.now();
+        const contextPromise = config.context?.length
+          ? gatherContext(config.context, { message: body.message, threadId, tenantId, env: this.env })
+          : undefined;
+
         // Load history: prefer episodic (D1) if available, else DO storage
         const episodicLimit = config.memory?.episodic?.limit ?? 50;
         let history: ModelMessage[] = [];
@@ -562,6 +579,35 @@ export function createAgent(config: AgentConfig) {
           }
         }
 
+        let turnContext = '';
+        if (contextPromise) {
+          const gathered = await contextPromise;
+          for (const o of gathered.outcomes) {
+            if (o.outcome === 'error' || o.outcome === 'timeout') {
+              console.warn(
+                `[honi] Context provider "${o.name}" ${o.outcome === 'timeout' ? 'timed out' : 'failed'}; turn continues without it.`,
+                o.error instanceof Error ? o.error.message : '',
+              );
+            }
+            collector?.emit({
+              type: 'agent.phase',
+              agentName: config.name,
+              threadId,
+              timestamp: contextStartedAt,
+              durationMs: o.durationMs,
+              metadata: {
+                phase: 'context.provide',
+                provider: o.name,
+                placement: o.placement,
+                outcome: o.outcome,
+                ...(o.text ? { chars: o.text.length } : {}),
+              },
+            });
+          }
+          if (gathered.system) systemPrompt = systemPrompt ? `${systemPrompt}\n\n${gathered.system}` : gathered.system;
+          turnContext = gathered.turn;
+        }
+
         const { messages, system } = await measurePhase(
           collector,
           {
@@ -578,6 +624,7 @@ export function createAgent(config: AgentConfig) {
               systemPrompt,
               history,
               message: body.message,
+              turnContext,
               cache: config.cache,
             }),
         );

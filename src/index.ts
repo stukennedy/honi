@@ -28,6 +28,8 @@ export type {
   GraphConfig,
   RecursiveConfig,
   CacheConfig,
+  ContextProvider,
+  ContextRequest,
 } from './types.js';
 
 // Providers
