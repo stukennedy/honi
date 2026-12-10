@@ -2,7 +2,7 @@
 export const NAMESPACE_METADATA = 'honi_namespace';
 const UNSCOPED_OVERFETCH = 4;
 /** Vectorize's topK ceiling when metadata is returned. */
-const MAX_TOP_K_WITH_METADATA = 20;
+const MAX_TOP_K_WITH_METADATA = 50;
 
 export interface SemanticResult {
   text: string;
@@ -77,7 +77,7 @@ export class SemanticMemory {
   ): Promise<SemanticResult[]> {
     const values = await this.embed(query);
     const matches = await this.vectorize.query(values, {
-      topK: namespace ? topK : Math.min(topK * UNSCOPED_OVERFETCH, MAX_TOP_K_WITH_METADATA),
+      topK: namespace ? topK : Math.max(topK, Math.min(topK * UNSCOPED_OVERFETCH, MAX_TOP_K_WITH_METADATA)),
       returnMetadata: 'all',
       ...(filter ? { filter } : {}),
       ...(namespace ? { namespace } : {}),

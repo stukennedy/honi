@@ -292,8 +292,7 @@ export class KnowledgeStore {
          JOIN knowledge_documents d ON d.id = c.doc_id AND d.version = c.version AND d.status != 'deleted'`,
       )
       .toArray();
-    this.generation = Math.max(Date.now(), this.generation + 1);
-    const generation = this.generation.toString(36);
+    const generation = this.nextStamp().toString(36);
     const fresh = await Promise.all(
       chunks.map(async (c) => `${await this.vectorId(c.doc_id, c.version, c.seq)}:${generation}`),
     );
@@ -325,8 +324,18 @@ export class KnowledgeStore {
     });
   }
 
+  /**
+   * Strictly increasing within this object, so a readiness check that read
+   * one submission stamp cannot match a later submission's.
+   */
   /** @internal */
-  generation = 0;
+  nextStamp(): number {
+    this.lastStamp = Math.max(Date.now(), this.lastStamp + 1);
+    return this.lastStamp;
+  }
+
+  /** @internal */
+  lastStamp = 0;
 
   deleteDocument(id: string, options: { expectedVersion?: number } = {}): { removed: boolean; version?: number } {
     return this.storage.transactionSync(() => {
@@ -583,8 +592,8 @@ export class KnowledgeStore {
   private async markApplied(): Promise<void> {
     const index = this.options.vectors!.index as Partial<Pick<VectorizeIndex, 'getByIds'>>;
     const waitingDocs = this.sql
-      .exec<{ id: string; version: number; chunk_count: number; vectors_verified: number }>(
-        `SELECT id, version, chunk_count, vectors_verified FROM knowledge_documents
+      .exec<{ id: string; version: number; chunk_count: number; vectors_verified: number; vectors_submitted_at: number }>(
+        `SELECT id, version, chunk_count, vectors_verified, vectors_submitted_at FROM knowledge_documents
          WHERE status = 'indexing' AND vectors_submitted_at IS NOT NULL AND NOT EXISTS (
            SELECT 1 FROM knowledge_vector_outbox o JOIN knowledge_chunks c ON c.vector_id = o.vector_id
            WHERE c.doc_id = knowledge_documents.id AND o.op = 'upsert')
@@ -624,11 +633,12 @@ export class KnowledgeStore {
       this.sql.exec(
         `UPDATE knowledge_documents
          SET vectors_verified = ?, status = CASE WHEN ? >= chunk_count THEN 'ready' ELSE status END
-         WHERE id = ? AND version = ? AND status = 'indexing'`,
+         WHERE id = ? AND version = ? AND status = 'indexing' AND vectors_submitted_at = ?`,
         verified,
         verified,
         doc.id,
         doc.version,
+        doc.vectors_submitted_at,
       );
       if (budget <= 0) return;
     }
@@ -648,7 +658,7 @@ export class KnowledgeStore {
              WHERE c.doc_id = knowledge_documents.id AND c.version = knowledge_documents.version
                AND c.vector_id IN (SELECT value FROM json_each(?))
            )`,
-          Date.now(),
+          this.nextStamp(),
           JSON.stringify(ids),
         );
         this.sql.exec(

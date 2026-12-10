@@ -526,3 +526,28 @@ describe('reindexVectors gives fresh, tenant-specific ids', () => {
     expect(vec.stored.size).toBe(2);
   });
 });
+
+describe('a reindex during a readiness check', () => {
+  it('is not marked ready by the check that read the old ids', async () => {
+    const { store, vec } = vectorStore();
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    vec.hold(true);
+    await store.syncVectors();
+    vec.hold(false);
+    let release!: () => void;
+    const getByIds = vec.raw.getByIds;
+    vec.raw.getByIds = async (ids: string[]) => {
+      await new Promise<void>((r) => (release = r));
+      return getByIds(ids);
+    };
+    const checking = store.syncVectors();
+    await new Promise((r) => setTimeout(r, 0));
+    await store.reindexVectors();
+    vec.raw.getByIds = getByIds;
+    vec.hold(true);
+    release();
+    await checking;
+    await store.syncVectors();
+    expect(store.getDocument('faq')?.status).toBe('indexing');
+  });
+});
