@@ -214,6 +214,118 @@ const path = await graph.shortestPath('alice', 'bob');
 const neighbours = await graph.getNeighbours('alice', 'out', ['manages']);
 ```
 
+## Multi-tenant agents, context providers and a knowledge base
+
+### Tenancy
+
+One agent deployment often serves many businesses. `resolveTenant` names the
+tenant of each request from something your Worker trusts (a verified session,
+an API key, the number that was called):
+
+```typescript
+const agent = createAgent({
+  name: 'reception',
+  model: 'gemini-3.5-flash-lite',
+  resolveTenant: async (request, env) => verifiedOrgId(request, env), // null → 403
+  memory: { enabled: true, episodic: { enabled: true }, semantic: { enabled: true } },
+});
+```
+
+With a resolver, each tenant's thread gets its own Durable Object, episodic
+rows are keyed by tenant and thread, semantic memory is written to and searched
+in the tenant's own Vectorize namespace, graph memory uses a per-tenant graph id,
+and tools receive `ctx.tenantId`. The Worker drops any client-sent
+`x-honi-tenant` header and refuses (403) a request it cannot resolve.
+`routeToAgent` and the other multi-agent helpers take `tenantId`.
+
+Turning on `resolveTenant` for an agent that already has data moves every
+thread to a new Durable Object name, so existing thread history is not carried
+over.
+
+Without a resolver, semantic memory is scoped to the agent's own namespace
+(`agent:<name>`). Vectors written by earlier versions sit in the default
+namespace. Set `semantic.includeUnscoped: true` (with a metadata index on
+`agent`) to keep finding them while you migrate.
+
+### Context providers
+
+`context` runs before every model call: a tenant's brief, retrieved documents,
+account state. Providers run in parallel. One that throws, or misses its
+`timeoutMs`, is left out and the turn goes on without it.
+
+```typescript
+context: [
+  { name: 'Business brief', placement: 'system', provide: ({ tenantId, env }) => loadBrief(env, tenantId) },
+  { name: 'Open orders', timeoutMs: 150, provide: ({ tenantId, message, signal }) => lookup(tenantId, message, signal) },
+],
+```
+
+`turn` blocks (the default) go in this turn's user message, ahead of what the
+user said. They are never persisted, and the cached system prompt and history
+prefix stay byte-identical across turns. `system` blocks join the system
+prompt, so use them only for content that stays the same from turn to turn.
+
+### Knowledge base
+
+`createKnowledgeBase` gives each tenant a document store in its own
+SQLite-backed Durable Object.
+
+- **Store.** The object holds the tenant's versioned documents, heading-labelled
+  chunks and an FTS5 index. SQLite is the source of truth.
+- **Vectors.** With `vectorize` configured, chunk vectors are mirrored into the
+  tenant's namespace in a Vectorize index of their own. The index can be
+  rebuilt from SQLite at any time.
+- **Search.** Keyword and vector ranks are merged by reciprocal rank. If the
+  vector half misses its deadline, the keyword hits come back alone.
+
+```typescript
+const kb = createKnowledgeBase({ vectorize: { binding: 'KNOWLEDGE_VECTORS' } }); // bge-m3, 1024 dims
+
+const agent = createAgent({
+  name: 'reception',
+  model: 'gemini-3.5-flash-lite',
+  resolveTenant,
+  context: [kb.provider({ limit: 3, timeoutMs: 400, vectorTimeoutMs: 150 })],
+});
+
+export const KnowledgeBase = kb.DurableObject;
+
+// Upload, replace and delete from your own routes:
+await kb.client(env).putDocument(orgId, { id: 'faq', name: 'FAQ', text });
+await kb.client(env).deleteDocument(orgId, 'faq');
+```
+
+```toml
+[[durable_objects.bindings]]
+name = "KNOWLEDGE"
+class_name = "KnowledgeBase"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["KnowledgeBase"]   # needs the SQLite storage backend
+
+[[vectorize]]
+binding = "KNOWLEDGE_VECTORS"
+index_name = "knowledge"                 # dimensions = 1024, metric = "cosine"
+```
+
+How replacing and deleting documents works:
+
+- **Replace.** Putting a document again writes a new version and swaps its
+  keyword results atomically. Sending unchanged text again does nothing.
+- **Delete.** Deleting a document removes it from every search at once.
+- **Vector writes.** Writes to Vectorize are queued in an outbox inside the
+  same transaction, then applied from the object's alarm, retried until they
+  succeed, and never assigned to another document. A document reads `indexing`
+  until its vectors are applied, then `ready`.
+- **Size.** Documents are plain text (Markdown headings become section labels),
+  up to 1,000,000 characters by default.
+- **Other file types.** Extract PDF, DOCX or HTML to text before calling
+  `putDocument`.
+
+`KnowledgeStore` is the same store without the Durable Object wrapper, for use
+inside a SQLite-backed object of your own.
+
 ## Core Concepts
 
 ### Agents
@@ -565,6 +677,8 @@ Set top-level `aiGateway` to route LLM calls through [Cloudflare AI Gateway](htt
 | `maxSteps` | `number`              | `10`              | Max tool-calling loop iterations           |
 | `aiGateway` | `AiGatewayConfig`    | —                 | Route LLM calls through CF AI Gateway      |
 | `cache`    | `boolean \| CacheConfig` | `false`       | Anthropic prompt caching (see below)       |
+| `resolveTenant` | `(request, env) => string \| null` | — | Tenant for each request (see Multi-tenant agents) |
+| `context`  | `ContextProvider[]`   | `[]`              | Context gathered before every model call   |
 
 Returns `{ fetch, DurableObject }`.
 

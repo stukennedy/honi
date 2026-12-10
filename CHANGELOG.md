@@ -1,5 +1,55 @@
 # Changelog
 
+## Unreleased
+
+Multi-tenant retrieval: tenant scoping across every memory tier, a
+context-provider hook, and a per-tenant knowledge base.
+
+### Security
+
+- **Semantic memory no longer searches the whole Vectorize index.** Search ran
+  with no filter or namespace, so any agent or thread sharing an index could be
+  shown another's past messages. Vectors are now written to and searched in one
+  namespace: the tenant's (with `resolveTenant`) or the agent's own
+  (`agent:<name>`).
+
+### Added
+
+- **`resolveTenant`.** Gives each request a tenant, resolved in the Worker.
+  - Each tenant's thread gets its own Durable Object.
+  - Episodic rows are keyed by tenant and thread.
+  - Graph memory uses a per-tenant graph id.
+  - Tools receive `ctx.tenantId` and `ctx.threadId`, over chat and MCP alike.
+  - A request the resolver cannot place is refused with 403.
+  - `routeToAgent` and the other multi-agent helpers take `tenantId`.
+- **`context: ContextProvider[]`.** Context gathered before each model call.
+  - Providers run in parallel, each with an optional deadline.
+  - `turn` blocks ride in the user message and are never persisted, so the
+    prompt cache keeps working.
+  - `system` blocks join the system prompt.
+- **`createKnowledgeBase` / `KnowledgeStore`.** Per-tenant document storage.
+  - SQLite plus FTS5 in a Durable Object is the source of truth: versioned
+    documents, delete-by-document, hybrid search by reciprocal rank.
+  - A Vectorize mirror is fed through a transactional outbox.
+  - Comes with a client and a context provider.
+- **`semantic.model`, `semantic.minScore` and `semantic.includeUnscoped`.**
+  Embedding model, score threshold, and a transition aid for vectors written
+  before namespacing.
+
+### Fixed
+
+- **`GET`/`DELETE /history` now tell the object which thread they are for.**
+  Before this, DELETE cleared the `default` thread's episodic rows rather than
+  the requested thread's.
+
+### Upgrading
+
+- **Semantic memory.** Existing vectors sit in the default namespace and are no
+  longer searched. Set `semantic.includeUnscoped: true` while you migrate; it
+  also needs a metadata index on `agent`.
+- **Thread history.** Turning on `resolveTenant` moves every thread to a new
+  Durable Object name, so existing thread history is not carried over.
+
 ## 1.0.0 — 2026-08-31
 
 The 1.0 milestone: 0.9.0's AI SDK 7 migration, hardened by two review
