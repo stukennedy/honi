@@ -254,7 +254,9 @@ Without a resolver, semantic memory is scoped to the agent's own namespace
 namespace and are not found there. An index that only ever held one agent's
 memory can keep the 1.0 behaviour with `semantic.scope: 'unscoped'`: no
 namespace on writes or searches, so every thread sees every other thread's
-memory, as before. It cannot be combined with `resolveTenant`.
+memory, as before. Vectors written into a namespace carry `honi_namespace`
+metadata and are left out of an unscoped search, so tenants' memory stays
+out even on a shared index. It cannot be combined with `resolveTenant`.
 
 Without a resolver, thread ids starting `["tenant",` are refused (400): they
 are the object names tenant threads use.

@@ -279,27 +279,54 @@ export class KnowledgeStore {
    * With `expectedVersion`, a replayed delete cannot remove a later upload.
    */
   /**
-   * Queues every live chunk's vector again: for documents stored before
-   * vectors were configured, or after moving to a new index or model.
-   * Documents read `indexing` until the new vectors can be read back.
+   * Re-embeds every live chunk under a fresh vector id: for documents stored
+   * before vectors were configured (their ids carry no tenant), or after
+   * moving to a new index or model. Fresh ids mean readiness cannot be
+   * satisfied by the old vectors. Old ids are queued for deletion.
    */
-  reindexVectors(): { queued: number } {
+  async reindexVectors(): Promise<{ queued: number }> {
     if (!this.hasVectors) return { queued: 0 };
+    const chunks = this.sql
+      .exec<{ id: number; doc_id: string; version: number; seq: number; vector_id: string }>(
+        `SELECT c.id, c.doc_id, c.version, c.seq, c.vector_id FROM knowledge_chunks c
+         JOIN knowledge_documents d ON d.id = c.doc_id AND d.version = c.version AND d.status != 'deleted'`,
+      )
+      .toArray();
+    this.generation = Math.max(Date.now(), this.generation + 1);
+    const generation = this.generation.toString(36);
+    const fresh = await Promise.all(
+      chunks.map(async (c) => `${await this.vectorId(c.doc_id, c.version, c.seq)}:${generation}`),
+    );
     return this.storage.transactionSync(() => {
-      this.sql.exec(
-        `INSERT INTO knowledge_vector_outbox (vector_id, op)
-         SELECT c.vector_id, 'upsert' FROM knowledge_chunks c
-         JOIN knowledge_documents d ON d.id = c.doc_id AND d.version = c.version AND d.status != 'deleted'
-         WHERE true
-         ON CONFLICT (vector_id) DO UPDATE SET op = 'upsert', attempts = 0, last_error = NULL`,
-      );
-      this.sql.exec(
-        `UPDATE knowledge_documents SET status = 'indexing', vectors_submitted_at = NULL, vectors_verified = 0
-         WHERE status != 'deleted' AND chunk_count > 0`,
-      );
-      return { queued: this.pendingVectorWrites() };
+      let queued = 0;
+      const docs = new Set<string>();
+      chunks.forEach((c, i) => {
+        const moved = this.sql
+          .exec('UPDATE knowledge_chunks SET vector_id = ? WHERE id = ? AND vector_id = ?', fresh[i], c.id, c.vector_id)
+          .rowsWritten;
+        if (moved === 0) return;
+        this.sql.exec(
+          `INSERT INTO knowledge_vector_outbox (vector_id, op) VALUES (?, 'delete')
+           ON CONFLICT (vector_id) DO UPDATE SET op = 'delete', attempts = 0, last_error = NULL`,
+          c.vector_id,
+        );
+        this.sql.exec("INSERT INTO knowledge_vector_outbox (vector_id, op) VALUES (?, 'upsert')", fresh[i]);
+        docs.add(c.doc_id);
+        queued += 1;
+      });
+      for (const id of docs) {
+        this.sql.exec(
+          `UPDATE knowledge_documents SET status = 'indexing', vectors_submitted_at = NULL, vectors_verified = 0
+           WHERE id = ?`,
+          id,
+        );
+      }
+      return { queued };
     });
   }
+
+  /** @internal */
+  generation = 0;
 
   deleteDocument(id: string, options: { expectedVersion?: number } = {}): { removed: boolean; version?: number } {
     return this.storage.transactionSync(() => {

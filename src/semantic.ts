@@ -1,3 +1,9 @@
+/** Marks a namespaced vector, so a search without a namespace can leave it out. */
+export const NAMESPACE_METADATA = 'honi_namespace';
+const UNSCOPED_OVERFETCH = 4;
+/** Vectorize's topK ceiling when metadata is returned. */
+const MAX_TOP_K_WITH_METADATA = 20;
+
 export interface SemanticResult {
   text: string;
   score: number;
@@ -48,7 +54,12 @@ export class SemanticMemory {
   ): Promise<void> {
     const values = await this.embed(text);
     await this.vectorize.upsert([
-      { id, values, metadata: { ...metadata, text }, ...(namespace ? { namespace } : {}) },
+      {
+        id,
+        values,
+        metadata: { ...metadata, text, ...(namespace ? { [NAMESPACE_METADATA]: namespace } : {}) },
+        ...(namespace ? { namespace } : {}),
+      },
     ]);
   }
 
@@ -58,19 +69,23 @@ export class SemanticMemory {
     filter?: VectorizeVectorMetadataFilter,
     /**
      * Vectorize namespace to search. Applied before the similarity search, so
-     * nothing outside it is scored. Omit only for an index holding one tenant.
+     * nothing outside it is scored. Without one, the query covers every
+     * namespace, so vectors written into a namespace are dropped from the
+     * results: only unnamespaced vectors come back.
      */
     namespace?: string,
   ): Promise<SemanticResult[]> {
     const values = await this.embed(query);
     const matches = await this.vectorize.query(values, {
-      topK,
+      topK: namespace ? topK : Math.min(topK * UNSCOPED_OVERFETCH, MAX_TOP_K_WITH_METADATA),
       returnMetadata: 'all',
       ...(filter ? { filter } : {}),
       ...(namespace ? { namespace } : {}),
     });
     return matches.matches
       .filter((m) => m.score > this.minScore)
+      .filter((m) => namespace !== undefined || m.metadata?.[NAMESPACE_METADATA] === undefined)
+      .slice(0, topK)
       .map((m) => ({
         text: (m.metadata?.text as string) ?? '',
         score: m.score,

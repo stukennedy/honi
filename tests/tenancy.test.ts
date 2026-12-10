@@ -526,3 +526,26 @@ describe('review fixes: full review 2', () => {
     expect(await requests[0].json()).toEqual({ tenant: 'acme', message: 'Hi' });
   });
 });
+
+describe('unscoped semantic memory never sees namespaced vectors', () => {
+  it('drops tenant vectors that a query without a namespace returns', async () => {
+    const { ai } = fakeAi();
+    const vec = fakeVectorize([
+      { score: 0.99, metadata: { text: 'acme secret', honi_namespace: 'tenant:acme' } },
+      { score: 0.9, metadata: { text: 'old fact' } },
+    ]);
+    const memory = new SemanticMemory(vec.index, ai);
+    const hits = await memory.search('q', 3);
+    expect(hits.map((h) => h.text)).toEqual(['old fact']);
+  });
+
+  it('marks what it writes into a namespace', async () => {
+    const { ai } = fakeAi();
+    const upserts: Array<{ metadata: Record<string, string> }> = [];
+    const index = {
+      upsert: async (v: typeof upserts) => (upserts.push(...v), {}),
+    } as unknown as VectorizeIndex;
+    await new SemanticMemory(index, ai).upsert('id', 'text', { agent: 'support' }, 'tenant:acme');
+    expect(upserts[0].metadata.honi_namespace).toBe('tenant:acme');
+  });
+});

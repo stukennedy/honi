@@ -477,10 +477,52 @@ describe('reindexVectors', () => {
     const store = new KnowledgeStore(storage, {
       vectors: { index: vec.index, ai: fakeAi() as unknown as Ai, namespace: 'tenant:acme' },
     });
-    expect(store.reindexVectors().queued).toBe(2);
+    expect((await store.reindexVectors()).queued).toBe(2);
     expect(store.getDocument('faq')?.status).toBe('indexing');
     await store.syncVectors();
     expect(vec.stored.size).toBe(2);
     expect(store.getDocument('faq')?.status).toBe('ready');
+  });
+});
+
+describe('reindexVectors gives fresh, tenant-specific ids', () => {
+  const legacy = async () => {
+    const storage = sqliteStorage();
+    await new KnowledgeStore(storage).putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    return storage;
+  };
+
+  it('two tenants reindexing the same document id never share a vector', async () => {
+    const vec = fakeVectorIndex();
+    const stores = await Promise.all(
+      ['tenant:a', 'tenant:b'].map(async (namespace) =>
+        new KnowledgeStore(await legacy(), {
+          vectors: { index: vec.index, ai: fakeAi() as unknown as Ai, namespace },
+        }),
+      ),
+    );
+    for (const store of stores) {
+      await store.reindexVectors();
+      await store.syncVectors();
+    }
+    expect(vec.stored.size).toBe(4);
+    stores[0].deleteDocument('faq');
+    await stores[0].syncVectors();
+    expect(vec.stored.size).toBe(2);
+  });
+
+  it('stays indexing until the new vectors are applied, even when the old ones are present', async () => {
+    const { store, vec } = vectorStore();
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    await store.syncVectors();
+    expect(store.getDocument('faq')?.status).toBe('ready');
+    vec.hold(true);
+    await store.reindexVectors();
+    await store.syncVectors();
+    expect(store.getDocument('faq')?.status).toBe('indexing');
+    vec.hold(false);
+    await store.syncVectors();
+    expect(store.getDocument('faq')?.status).toBe('ready');
+    expect(vec.stored.size).toBe(2);
   });
 });

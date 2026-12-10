@@ -183,7 +183,7 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
           return json(result);
         }
         if (request.method === 'POST' && url.pathname === '/reindex') {
-          const result = store.reindexVectors();
+          const result = await store.reindexVectors();
           await this.wakeNow(store);
           return json(result);
         }
