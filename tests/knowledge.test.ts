@@ -384,3 +384,31 @@ describe('review fixes: final round', () => {
     expect(store.getDocument('faq')?.version).toBe(2);
   });
 });
+
+describe('review fixes: bounded readiness checks', () => {
+  it('reads back a large document across several syncs, keeping progress', async () => {
+    const vec = fakeVectorIndex();
+    const store = new KnowledgeStore(sqliteStorage(), {
+      vectors: { index: vec.index, ai: fakeAi() as unknown as Ai, namespace: 'tenant:acme' },
+      chunk: { targetChars: 10, maxChars: 60 },
+    });
+    let reads = 0;
+    const getByIds = vec.raw.getByIds;
+    vec.raw.getByIds = async (ids: string[]) => ((reads += 1), getByIds(ids));
+    const text = Array.from({ length: 450 }, (_, i) => `Paragraph ${i} about hours.`).join('\n\n');
+    const doc = await store.putDocument({ id: 'big', name: 'Big', text });
+    expect(doc.chunks).toBe(450);
+
+    const first = await store.syncVectors();
+    expect(first.awaitingIndex).toBe(1);
+    expect(reads).toBe(10);
+    let syncs = 1;
+    while (store.getDocument('big')!.status === 'indexing' && syncs < 10) {
+      await store.syncVectors();
+      syncs += 1;
+    }
+    expect(store.getDocument('big')!.status).toBe('ready');
+    expect(syncs).toBe(3);
+    expect(reads).toBe(Math.ceil(450 / 20));
+  });
+});

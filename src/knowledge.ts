@@ -81,11 +81,13 @@ export class VersionConflictError extends Error {
 /** Columns added after the table's first release; existing objects get them on start. */
 const ADDED_DOCUMENT_COLUMNS: Array<[string, string]> = [
   ['vectors_submitted_at', 'INTEGER'],
+  ['vectors_verified', 'INTEGER NOT NULL DEFAULT 0'],
 ];
 
 const RRF_K = 60;
-const APPLY_CHECK_DOCS = 20;
 const GET_BY_IDS_BATCH = 20;
+/** Vector ids read back per sync, across documents: well inside a Worker's subrequest budget. */
+const APPLY_CHECK_IDS = 200;
 const CANDIDATES = 10;
 const EMBED_BATCH = 50;
 
@@ -254,7 +256,7 @@ export class KnowledgeStore {
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, version = excluded.version,
            content_hash = excluded.content_hash, status = excluded.status, chars = excluded.chars,
            chunk_count = excluded.chunk_count, updated_at = excluded.updated_at,
-           vectors_submitted_at = NULL`,
+           vectors_submitted_at = NULL, vectors_verified = 0`,
         input.id,
         input.name,
         version,
@@ -289,7 +291,7 @@ export class KnowledgeStore {
       const version = existing.version + 1;
       this.sql.exec(
         `UPDATE knowledge_documents SET status = 'deleted', version = ?, content_hash = '', chars = 0, chunk_count = 0,
-           updated_at = ?, vectors_submitted_at = NULL
+           updated_at = ?, vectors_submitted_at = NULL, vectors_verified = 0
          WHERE id = ?`,
         version,
         Date.now(),
@@ -369,6 +371,10 @@ export class KnowledgeStore {
         "SELECT COUNT(*) AS n FROM knowledge_documents WHERE status = 'indexing' AND vectors_submitted_at IS NOT NULL",
       )
       .one().n;
+  }
+
+  get isSyncing(): boolean {
+    return this.syncing !== undefined;
   }
 
   /** Outbox rows never tried yet: work that should run now, not after a retry delay. */
@@ -518,53 +524,63 @@ export class KnowledgeStore {
 
   /**
    * Vectorize applies writes asynchronously: an accepted upsert is not yet
-   * searchable. A document turns `ready` once `getByIds` returns every
+   * searchable. A document turns `ready` once `getByIds` has returned every
    * vector of its current version. Ids are never reused, so presence means
-   * this version's writes were applied. A binding without `getByIds` is
+   * this version's writes were applied. Progress is saved, and each sync
+   * reads back a bounded number of ids. A binding without `getByIds` is
    * taken at its word.
    */
   private async markApplied(): Promise<void> {
+    const index = this.options.vectors!.index as Partial<Pick<VectorizeIndex, 'getByIds'>>;
     const waitingDocs = this.sql
-      .exec<{ id: string; version: number }>(
-        `SELECT id, version FROM knowledge_documents
+      .exec<{ id: string; version: number; chunk_count: number; vectors_verified: number }>(
+        `SELECT id, version, chunk_count, vectors_verified FROM knowledge_documents
          WHERE status = 'indexing' AND vectors_submitted_at IS NOT NULL AND NOT EXISTS (
            SELECT 1 FROM knowledge_vector_outbox o JOIN knowledge_chunks c ON c.vector_id = o.vector_id
            WHERE c.doc_id = knowledge_documents.id AND o.op = 'upsert')
-         ORDER BY updated_at LIMIT ?`,
-        APPLY_CHECK_DOCS,
+         ORDER BY updated_at`,
       )
       .toArray();
-    if (waitingDocs.length === 0) return;
-    const index = this.options.vectors!.index as Partial<Pick<VectorizeIndex, 'getByIds'>>;
+    let budget = APPLY_CHECK_IDS;
     for (const doc of waitingDocs) {
-      const ids = this.sql
-        .exec<{ vector_id: string }>(
-          'SELECT vector_id FROM knowledge_chunks WHERE doc_id = ? AND version = ?',
-          doc.id,
-          doc.version,
-        )
-        .toArray()
-        .map((r) => r.vector_id);
-      let applied = true;
+      let verified = doc.vectors_verified;
       if (typeof index.getByIds === 'function') {
-        try {
-          for (let i = 0; i < ids.length && applied; i += GET_BY_IDS_BATCH) {
-            const batch = ids.slice(i, i + GET_BY_IDS_BATCH);
-            const found = await index.getByIds(batch);
-            applied = found.length === batch.length;
+        while (verified < doc.chunk_count && budget > 0) {
+          const ids = this.sql
+            .exec<{ vector_id: string }>(
+              'SELECT vector_id FROM knowledge_chunks WHERE doc_id = ? AND version = ? ORDER BY seq LIMIT ? OFFSET ?',
+              doc.id,
+              doc.version,
+              Math.min(GET_BY_IDS_BATCH, budget),
+              verified,
+            )
+            .toArray()
+            .map((r) => r.vector_id);
+          if (ids.length === 0) break;
+          budget -= ids.length;
+          let found: unknown[];
+          try {
+            found = await index.getByIds(ids);
+          } catch (error) {
+            console.warn('[honi] Could not check knowledge vectors:', (error as Error).message);
+            return;
           }
-        } catch (error) {
-          console.warn('[honi] Could not check knowledge vectors:', (error as Error).message);
-          return;
+          if (found.length !== ids.length) break;
+          verified += ids.length;
         }
+      } else {
+        verified = doc.chunk_count;
       }
-      if (applied) {
-        this.sql.exec(
-          "UPDATE knowledge_documents SET status = 'ready' WHERE id = ? AND version = ? AND status = 'indexing'",
-          doc.id,
-          doc.version,
-        );
-      }
+      this.sql.exec(
+        `UPDATE knowledge_documents
+         SET vectors_verified = ?, status = CASE WHEN ? >= chunk_count THEN 'ready' ELSE status END
+         WHERE id = ? AND version = ? AND status = 'indexing'`,
+        verified,
+        verified,
+        doc.id,
+        doc.version,
+      );
+      if (budget <= 0) return;
     }
   }
 

@@ -238,7 +238,7 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
      */
     /** @internal */
     async ensureSyncScheduled(store: KnowledgeStore): Promise<void> {
-      if (!store.hasVectors || store.freshVectorWrites() === 0) return;
+      if (!store.hasVectors || store.isSyncing || store.freshVectorWrites() === 0) return;
       if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now());
     }
   }

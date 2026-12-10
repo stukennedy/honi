@@ -216,3 +216,34 @@ describe('review fixes: alarm back-off', () => {
     expect(alarms.has(name)).toBe(false);
   });
 });
+
+describe('review fixes: reads during the first sync', () => {
+  it('a read while the first upsert is in flight leaves the retry delay to the alarm', async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>((r) => (release = r));
+    const env: Record<string, unknown> = {
+      AI: { run: async (_m: string, i: { text: string[] }) => ({ data: i.text.map(() => [1, 0]) }) },
+      KNOWLEDGE_VECTORS: {
+        upsert: async () => {
+          await blocked;
+          throw new Error('down');
+        },
+        deleteByIds: async () => ({}),
+        query: async () => ({ matches: [] }),
+      },
+    };
+    const kb = createKnowledgeBase({ vectorize: {}, syncRetryMs: 30_000 });
+    const { ns, objects, alarms } = namespaceOf(kb, env);
+    env.KNOWLEDGE = ns;
+    await kb.client(env).putDocument('acme', DOC);
+    const name = JSON.stringify(['knowledge', 'acme']);
+    alarms.delete(name);
+    const running = objects.get(name)!.alarm();
+    await new Promise((r) => setTimeout(r, 5));
+    await kb.client(env).listDocuments('acme');
+    expect(alarms.has(name)).toBe(false);
+    release();
+    await running;
+    expect(alarms.get(name)!).toBeGreaterThan(Date.now() + 20_000);
+  });
+});
