@@ -325,12 +325,15 @@ How replacing and deleting documents works:
 - **Vector writes.** Writes to Vectorize are queued in an outbox inside the
   same transaction, then applied from the object's alarm and retried until they
   succeed. Each vector id hashes the tenant, so no two tenants' ids ever
-  collide in a shared index. A document reads `indexing` until the index
-  reports it has applied its vectors (`describe().processedUpToDatetime`), and
-  `ready` after that.
+  collide in a shared index. A document reads `indexing` until the index's
+  `describe()` reports its last mutation as processed, and `ready` after that.
+  On a binding without `describe()`, it turns `ready` once Vectorize has
+  accepted the writes.
 - **Replays.** Pass `expectedVersion` to `putDocument` and `deleteDocument`
-  (`0` means "not stored yet") so a late retry fails with 409 instead of
-  undoing a newer write. Without it, the last write wins.
+  so a late retry fails with 409 instead of undoing a newer write or bringing
+  back a deleted document. `0` means "never stored". A delete is a version too,
+  and `deleteDocument` returns its number. Without `expectedVersion`, the last
+  write wins.
 - **Size.** Documents are plain text (Markdown headings become section labels),
   up to 1,000,000 characters by default.
 - **Other file types.** Extract PDF, DOCX or HTML to text before calling

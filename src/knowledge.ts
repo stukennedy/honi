@@ -78,6 +78,12 @@ export class VersionConflictError extends Error {
   }
 }
 
+/** Columns added after the table's first release; existing objects get them on start. */
+const ADDED_DOCUMENT_COLUMNS: Array<[string, string]> = [
+  ['vectors_submitted_at', 'INTEGER'],
+  ['vectors_mutation_id', 'TEXT'],
+];
+
 const RRF_K = 60;
 const CANDIDATES = 10;
 const EMBED_BATCH = 50;
@@ -91,8 +97,7 @@ const SCHEMA = [
     status TEXT NOT NULL,
     chars INTEGER NOT NULL,
     chunk_count INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    vectors_submitted_at INTEGER
+    updated_at INTEGER NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS knowledge_chunks (
     id INTEGER PRIMARY KEY,
@@ -173,6 +178,12 @@ export class KnowledgeStore {
   ) {
     this.sql = storage.sql;
     for (const statement of SCHEMA) this.sql.exec(statement);
+    const columns = new Set(
+      this.sql.exec<{ name: string }>('PRAGMA table_info(knowledge_documents)').toArray().map((c) => c.name),
+    );
+    for (const [name, type] of ADDED_DOCUMENT_COLUMNS) {
+      if (!columns.has(name)) this.sql.exec(`ALTER TABLE knowledge_documents ADD COLUMN ${name} ${type}`);
+    }
   }
 
   get hasVectors(): boolean {
@@ -186,8 +197,9 @@ export class KnowledgeStore {
    * Re-sending unchanged text is a no-op.
    *
    * Without `expectedVersion` the last write wins. Pass the version the
-   * caller last saw (0 for "not stored yet") so a late retry of an older
-   * write fails with `VersionConflictError` instead of undoing a newer one.
+   * caller last saw (0 for "never stored"; a delete is a version too) so a
+   * late retry of an older write fails with `VersionConflictError` instead of
+   * undoing a newer one or bringing back a deleted document.
    */
   async putDocument(input: {
     id: string;
@@ -209,8 +221,8 @@ export class KnowledgeStore {
         .toArray()[0];
       const live = existing && existing.status !== 'deleted' ? existing : undefined;
       if (live && live.content_hash === hash) return toDocument(live);
-      if (input.expectedVersion !== undefined && input.expectedVersion !== (live?.version ?? 0)) {
-        throw new VersionConflictError(input.id, input.expectedVersion, live?.version ?? 0);
+      if (input.expectedVersion !== undefined && input.expectedVersion !== (existing?.version ?? 0)) {
+        throw new VersionConflictError(input.id, input.expectedVersion, existing?.version ?? 0);
       }
 
       const version = (existing?.version ?? 0) + 1;
@@ -241,7 +253,7 @@ export class KnowledgeStore {
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, version = excluded.version,
            content_hash = excluded.content_hash, status = excluded.status, chars = excluded.chars,
            chunk_count = excluded.chunk_count, updated_at = excluded.updated_at,
-           vectors_submitted_at = NULL`,
+           vectors_submitted_at = NULL, vectors_mutation_id = NULL`,
         input.id,
         input.name,
         version,
@@ -263,25 +275,26 @@ export class KnowledgeStore {
    * under the same id never reuses a version number, or a vector id.
    * With `expectedVersion`, a replayed delete cannot remove a later upload.
    */
-  deleteDocument(id: string, options: { expectedVersion?: number } = {}): { removed: boolean } {
+  deleteDocument(id: string, options: { expectedVersion?: number } = {}): { removed: boolean; version?: number } {
     return this.storage.transactionSync(() => {
       const existing = this.sql
         .exec<DocRow>('SELECT * FROM knowledge_documents WHERE id = ?', id)
         .toArray()[0];
-      const liveVersion = existing && existing.status !== 'deleted' ? existing.version : 0;
-      if (options.expectedVersion !== undefined && options.expectedVersion !== liveVersion) {
-        if (liveVersion === 0) return { removed: false };
-        throw new VersionConflictError(id, options.expectedVersion, liveVersion);
+      if (!existing || existing.status === 'deleted') return { removed: false, version: existing?.version };
+      if (options.expectedVersion !== undefined && options.expectedVersion !== existing.version) {
+        throw new VersionConflictError(id, options.expectedVersion, existing.version);
       }
-      if (!existing || existing.status === 'deleted') return { removed: false };
       this.retireChunks(id);
+      const version = existing.version + 1;
       this.sql.exec(
-        `UPDATE knowledge_documents SET status = 'deleted', content_hash = '', chars = 0, chunk_count = 0, updated_at = ?
+        `UPDATE knowledge_documents SET status = 'deleted', version = ?, content_hash = '', chars = 0, chunk_count = 0,
+           updated_at = ?, vectors_submitted_at = NULL, vectors_mutation_id = NULL
          WHERE id = ?`,
+        version,
         Date.now(),
         id,
       );
-      return { removed: true };
+      return { removed: true, version };
     });
   }
 
@@ -479,25 +492,16 @@ export class KnowledgeStore {
       const ids = batch.map((r) => r.vector_id);
       try {
         const values = await this.embed(batch.map((r) => r.text));
-        await vectors.index.upsert(
+        const mutation = await vectors.index.upsert(
           batch.map((r, j) => ({ id: r.vector_id, values: values[j], namespace: vectors.namespace })),
         );
-        this.clearOutbox(ids, 'upsert');
+        this.clearOutbox(ids, 'upsert', (mutation as { mutationId?: string } | undefined)?.mutationId);
         upserted += batch.length;
       } catch (error) {
         this.recordFailure(ids, error);
       }
     }
 
-    this.sql.exec(
-      `UPDATE knowledge_documents SET vectors_submitted_at = ?
-       WHERE status = 'indexing' AND vectors_submitted_at IS NULL AND NOT EXISTS (
-         SELECT 1 FROM knowledge_vector_outbox o
-         JOIN knowledge_chunks c ON c.vector_id = o.vector_id
-         WHERE c.doc_id = knowledge_documents.id AND o.op = 'upsert'
-       )`,
-      Date.now(),
-    );
     await this.markApplied();
     return {
       upserted,
@@ -513,44 +517,61 @@ export class KnowledgeStore {
 
   /**
    * Vectorize applies writes asynchronously: an accepted upsert is not yet
-   * searchable. A document turns `ready` only once the index reports it has
-   * processed everything up to a time after its last vectors were accepted.
+   * searchable. A document turns `ready` once the index reports its last
+   * mutation as processed, or a processed time after that mutation was
+   * accepted. An index binding without `describe()` is taken at its word.
    */
   private async markApplied(): Promise<void> {
-    const waiting = this.sql
-      .exec<{ n: number }>(
-        "SELECT COUNT(*) AS n FROM knowledge_documents WHERE status = 'indexing' AND vectors_submitted_at IS NOT NULL",
-      )
-      .one().n;
-    if (waiting === 0) return;
+    const waiting = `status = 'indexing' AND vectors_submitted_at IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM knowledge_vector_outbox o JOIN knowledge_chunks c ON c.vector_id = o.vector_id
+      WHERE c.doc_id = knowledge_documents.id AND o.op = 'upsert')`;
+    if (this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM knowledge_documents WHERE ${waiting}`).one().n === 0) {
+      return;
+    }
     const index = this.options.vectors!.index as Partial<Pick<VectorizeIndex, 'describe'>>;
-    let processedUpTo = Number.POSITIVE_INFINITY;
-    if (typeof index.describe === 'function') {
-      try {
-        const info = await index.describe();
-        processedUpTo = new Date(
-          (info as unknown as { processedUpToDatetime?: string | number }).processedUpToDatetime ?? NaN,
-        ).getTime();
-      } catch (error) {
-        console.warn('[honi] Could not read the knowledge index state:', (error as Error).message);
-        return;
-      }
-      if (!Number.isFinite(processedUpTo)) return;
+    if (typeof index.describe !== 'function') {
+      this.sql.exec(`UPDATE knowledge_documents SET status = 'ready' WHERE ${waiting}`);
+      return;
+    }
+    let processedAt: number;
+    let processedMutation: string | undefined;
+    try {
+      const info = (await index.describe()) as unknown as {
+        processedUpToDatetime?: string | number;
+        processedUpToMutation?: string | number;
+      };
+      processedAt = new Date(info.processedUpToDatetime ?? NaN).getTime();
+      processedMutation = info.processedUpToMutation === undefined ? undefined : String(info.processedUpToMutation);
+    } catch (error) {
+      console.warn('[honi] Could not read the knowledge index state:', (error as Error).message);
+      return;
     }
     this.sql.exec(
       `UPDATE knowledge_documents SET status = 'ready'
-       WHERE status = 'indexing' AND vectors_submitted_at IS NOT NULL AND vectors_submitted_at <= ?`,
-      processedUpTo === Number.POSITIVE_INFINITY ? Number.MAX_SAFE_INTEGER : processedUpTo,
+       WHERE ${waiting} AND ((vectors_mutation_id IS NOT NULL AND vectors_mutation_id = ?) OR vectors_submitted_at <= ?)`,
+      processedMutation ?? null,
+      Number.isFinite(processedAt) ? processedAt : -1,
     );
   }
 
   /** Clear rows only while they still ask for `op`: a supersede during the await re-queued them as something else. */
-  private clearOutbox(ids: string[], op: 'upsert' | 'delete'): void {
+  private clearOutbox(ids: string[], op: 'upsert' | 'delete', mutationId?: string): void {
     this.storage.transactionSync(() => {
       for (const id of ids) {
         this.sql.exec('DELETE FROM knowledge_vector_outbox WHERE vector_id = ? AND op = ?', id, op);
       }
       if (op === 'upsert') {
+        this.sql.exec(
+          `UPDATE knowledge_documents SET vectors_submitted_at = ?, vectors_mutation_id = ?
+           WHERE status = 'indexing' AND EXISTS (
+             SELECT 1 FROM knowledge_chunks c
+             WHERE c.doc_id = knowledge_documents.id AND c.version = knowledge_documents.version
+               AND c.vector_id IN (SELECT value FROM json_each(?))
+           )`,
+          Date.now(),
+          mutationId ?? null,
+          JSON.stringify(ids),
+        );
         this.sql.exec(
           `INSERT INTO knowledge_vector_outbox (vector_id, op)
            SELECT value, 'delete' FROM json_each(?)
@@ -588,7 +609,7 @@ export class KnowledgeStore {
   private async docKey(id: string): Promise<string> {
     const cached = this.docKeys.get(id);
     if (cached) return cached;
-    const key = (await sha256Hex(`${this.options.vectors?.namespace ?? ''}\u0000${id}`)).slice(0, 40);
+    const key = (await sha256Hex(JSON.stringify([this.options.vectors?.namespace ?? '', id]))).slice(0, 40);
     this.docKeys.set(id, key);
     return key;
   }

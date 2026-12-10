@@ -120,12 +120,12 @@ describe('KnowledgeStore without vectors', () => {
   it('takes a deleted document out of search and never reuses its version numbers', async () => {
     const store = new KnowledgeStore(sqliteStorage());
     await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
-    expect(store.deleteDocument('faq')).toEqual({ removed: true });
-    expect(store.deleteDocument('faq')).toEqual({ removed: false });
+    expect(store.deleteDocument('faq')).toEqual({ removed: true, version: 2 });
+    expect(store.deleteDocument('faq')).toEqual({ removed: false, version: 2 });
     expect(await store.search('parking')).toEqual([]);
     expect(store.listDocuments()).toEqual([]);
     const back = await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
-    expect(back.version).toBe(2);
+    expect(back.version).toBe(3);
   });
 
   it('refuses a document over the size limit', async () => {
@@ -306,8 +306,8 @@ describe('review fixes: knowledge store', () => {
   it('refuses a replayed DELETE once the document was uploaded again', async () => {
     const store = new KnowledgeStore(sqliteStorage());
     await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
-    expect(store.deleteDocument('faq', { expectedVersion: 1 })).toEqual({ removed: true });
-    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS, expectedVersion: 0 });
+    expect(store.deleteDocument('faq', { expectedVersion: 1 })).toEqual({ removed: true, version: 2 });
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS, expectedVersion: 2 });
     expect(() => store.deleteDocument('faq', { expectedVersion: 1 })).toThrow(VersionConflictError);
     expect(store.listDocuments()).toHaveLength(1);
   });
@@ -321,5 +321,62 @@ describe('review fixes: knowledge store', () => {
     vec.setLag(-1000);
     expect((await store.syncVectors()).awaitingIndex).toBe(0);
     expect(store.getDocument('faq')?.status).toBe('ready');
+  });
+});
+
+describe('review fixes: final round', () => {
+  it('upgrades a store created before the readiness columns existed', async () => {
+    const storage = sqliteStorage();
+    storage.db.run(`CREATE TABLE knowledge_documents (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, version INTEGER NOT NULL, content_hash TEXT NOT NULL,
+      status TEXT NOT NULL, chars INTEGER NOT NULL, chunk_count INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+    const store = new KnowledgeStore(storage);
+    expect((await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS })).version).toBe(1);
+  });
+
+  it('a replayed create cannot bring back a document deleted since', async () => {
+    const store = new KnowledgeStore(sqliteStorage());
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS, expectedVersion: 0 });
+    store.deleteDocument('faq', { expectedVersion: 1 });
+    await expect(
+      store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS, expectedVersion: 0 }),
+    ).rejects.toBeInstanceOf(VersionConflictError);
+    expect(await store.search('parking')).toEqual([]);
+  });
+
+  it('never gives two tenants the same vector id, whatever their ids contain', async () => {
+    const a = new KnowledgeStore(sqliteStorage(), {
+      vectors: { index: fakeVectorIndex().index, ai: fakeAi() as unknown as Ai, namespace: 'acme' },
+    });
+    const b = new KnowledgeStore(sqliteStorage(), {
+      vectors: { index: fakeVectorIndex().index, ai: fakeAi() as unknown as Ai, namespace: 'acme\u0000branch' },
+    });
+    expect(await a.vectorId('branch\u0000faq', 1, 0)).not.toBe(await b.vectorId('faq', 1, 0));
+  });
+
+  it('turns ready on an idle index once its own mutation is the last processed', async () => {
+    const { store, vec } = vectorStore();
+    vec.raw.upsert = (async (v: Array<{ id: string; namespace?: string }>) => {
+      for (const x of v) vec.stored.set(x.id, { namespace: x.namespace });
+      return { mutationId: 'mut-7' };
+    }) as typeof vec.raw.upsert;
+    (vec.raw as unknown as { describe: () => Promise<unknown> }).describe = async () => ({
+      processedUpToDatetime: new Date(Date.now() - 60_000).toISOString(),
+      processedUpToMutation: 'mut-7',
+    });
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    await store.syncVectors();
+    expect(store.getDocument('faq')?.status).toBe('ready');
+  });
+
+  it('two conditional writes from the same version: one applies, the other conflicts', async () => {
+    const store = new KnowledgeStore(sqliteStorage());
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    const results = await Promise.allSettled([
+      store.putDocument({ id: 'faq', name: 'FAQ', text: 'A', expectedVersion: 1 }),
+      store.putDocument({ id: 'faq', name: 'FAQ', text: 'B', expectedVersion: 1 }),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(store.getDocument('faq')?.version).toBe(2);
   });
 });

@@ -14,7 +14,7 @@ import { resolveModel } from './providers.js';
 import { ThreadMemory } from './memory.js';
 import { EpisodicMemory } from './episodic.js';
 import { SemanticMemory } from './semantic.js';
-import { TURN_CONTEXT_NOTE, gatherContext } from './context.js';
+import { TURN_CONTEXT_NOTE, defuseContextMarkers, gatherContext } from './context.js';
 import {
   TENANT_HEADER,
   THREAD_HEADER,
@@ -649,7 +649,7 @@ export function createAgent(config: AgentConfig) {
             buildPrompt({
               systemPrompt,
               history,
-              message: body.message,
+              message: turnContext ? defuseContextMarkers(body.message) : body.message,
               turnContext,
               cache: config.cache,
             }),

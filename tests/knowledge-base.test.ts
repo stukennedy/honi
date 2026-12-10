@@ -40,7 +40,7 @@ describe('createKnowledgeBase', () => {
     expect(await client.search('globex', 'when are you open')).toEqual([]);
     expect(objects.size).toBe(2);
     expect(await client.listDocuments('acme')).toMatchObject([{ id: 'faq', status: 'ready' }]);
-    expect(await client.deleteDocument('acme', 'faq')).toEqual({ removed: true });
+    expect(await client.deleteDocument('acme', 'faq')).toEqual({ removed: true, version: 2 });
     expect(await client.search('acme', 'open')).toEqual([]);
   });
 
@@ -186,6 +186,6 @@ describe('review fixes: knowledge base object', () => {
     await client.putDocument('acme', { ...DOC, expectedVersion: 0 });
     await expect(client.putDocument('acme', { ...DOC, text: 'changed', expectedVersion: 0 })).rejects.toThrow('409');
     await expect(client.deleteDocument('acme', 'faq', { expectedVersion: 2 })).rejects.toThrow('409');
-    expect(await client.deleteDocument('acme', 'faq', { expectedVersion: 1 })).toEqual({ removed: true });
+    expect(await client.deleteDocument('acme', 'faq', { expectedVersion: 1 })).toEqual({ removed: true, version: 2 });
   });
 });

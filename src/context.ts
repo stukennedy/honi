@@ -31,6 +31,14 @@ export function formatContextBlock(name: string, text: string, nonce?: string): 
   return `[${tag}]\n${text.trim()}\n[End of ${tag}]`;
 }
 
+/**
+ * The user's own words must not pass for a retrieved block: anything shaped
+ * like a block marker is defused before the message reaches the model.
+ */
+export function defuseContextMarkers(message: string): string {
+  return message.replace(/\[((?:End of )?[^\]\n]*#[0-9a-fA-F]+)\]/g, '($1)');
+}
+
 /** A per-turn marker id: a stored document cannot forge the end of its own block. */
 function turnNonce(): string {
   return [...crypto.getRandomValues(new Uint8Array(6))].map((b) => b.toString(16).padStart(2, '0')).join('');
