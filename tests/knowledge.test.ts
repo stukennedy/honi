@@ -16,12 +16,13 @@ function fakeVectorIndex() {
   const stored = new Map<string, { namespace?: string }>();
   let nextQuery: string[] = [];
   const log: string[] = [];
-  let lag = 0;
+  let holding = false;
+  const queued = new Map<string, { namespace?: string }>();
   const index = {
-    describe: async () => ({ processedUpToDatetime: new Date(Date.now() - lag).toISOString() }),
+    getByIds: async (ids: string[]) => ids.filter((id) => stored.has(id)).map((id) => ({ id })),
     upsert: async (vectors: Array<{ id: string; namespace?: string }>) => {
       log.push(`upsert:${vectors.map((v) => v.id).join(',')}`);
-      for (const v of vectors) stored.set(v.id, { namespace: v.namespace });
+      for (const v of vectors) (holding ? queued : stored).set(v.id, { namespace: v.namespace });
       return { mutationId: 'm' };
     },
     deleteByIds: async (ids: string[]) => {
@@ -42,7 +43,10 @@ function fakeVectorIndex() {
     stored,
     log,
     answer: (ids: string[]) => (nextQuery = ids),
-    setLag: (ms: number) => (lag = ms),
+    hold: (on: boolean) => {
+      holding = on;
+      if (!on) for (const [id, v] of queued) stored.set(id, v), queued.delete(id);
+    },
   };
 }
 
@@ -312,13 +316,13 @@ describe('review fixes: knowledge store', () => {
     expect(store.listDocuments()).toHaveLength(1);
   });
 
-  it('stays indexing until Vectorize reports it has applied the writes', async () => {
+  it('stays indexing until Vectorize has applied the writes', async () => {
     const { store, vec } = vectorStore();
-    vec.setLag(60_000);
+    vec.hold(true);
     await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
     expect(await store.syncVectors()).toEqual({ upserted: 2, deleted: 0, pending: 0, awaitingIndex: 1 });
     expect(store.getDocument('faq')?.status).toBe('indexing');
-    vec.setLag(-1000);
+    vec.hold(false);
     expect((await store.syncVectors()).awaitingIndex).toBe(0);
     expect(store.getDocument('faq')?.status).toBe('ready');
   });
@@ -354,7 +358,7 @@ describe('review fixes: final round', () => {
     expect(await a.vectorId('branch\u0000faq', 1, 0)).not.toBe(await b.vectorId('faq', 1, 0));
   });
 
-  it('turns ready on an idle index once its own mutation is the last processed', async () => {
+  it('turns ready once its vectors can be read back, however idle or busy the index is', async () => {
     const { store, vec } = vectorStore();
     vec.raw.upsert = (async (v: Array<{ id: string; namespace?: string }>) => {
       for (const x of v) vec.stored.set(x.id, { namespace: x.namespace });

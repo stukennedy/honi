@@ -189,3 +189,30 @@ describe('review fixes: knowledge base object', () => {
     expect(await client.deleteDocument('acme', 'faq', { expectedVersion: 1 })).toEqual({ removed: true, version: 2 });
   });
 });
+
+describe('review fixes: alarm back-off', () => {
+  it('a read does not cut short the retry delay of writes that already failed', async () => {
+    const env: Record<string, unknown> = {
+      AI: { run: async (_m: string, i: { text: string[] }) => ({ data: i.text.map(() => [1, 0]) }) },
+      KNOWLEDGE_VECTORS: {
+        upsert: async () => {
+          throw new Error('down');
+        },
+        deleteByIds: async () => ({}),
+        query: async () => ({ matches: [] }),
+      },
+    };
+    const kb = createKnowledgeBase({ vectorize: {}, syncRetryMs: 30_000 });
+    const { ns, objects, alarms } = namespaceOf(kb, env);
+    env.KNOWLEDGE = ns;
+    await kb.client(env).putDocument('acme', DOC);
+    const name = JSON.stringify(['knowledge', 'acme']);
+    alarms.delete(name);
+    await objects.get(name)!.alarm();
+    const retryAt = alarms.get(name)!;
+    expect(retryAt).toBeGreaterThan(Date.now() + 20_000);
+    alarms.delete(name);
+    await kb.client(env).listDocuments('acme');
+    expect(alarms.has(name)).toBe(false);
+  });
+});

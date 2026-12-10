@@ -44,7 +44,12 @@ export interface KnowledgeClient {
     tenantId: string,
     doc: { id: string; name: string; text: string; expectedVersion?: number },
   ): Promise<KnowledgeDocument>;
-  deleteDocument(tenantId: string, id: string, options?: { expectedVersion?: number }): Promise<{ removed: boolean }>;
+  /** `version` is the delete's own version: pass it as `expectedVersion` to recreate the document. */
+  deleteDocument(
+    tenantId: string,
+    id: string,
+    options?: { expectedVersion?: number },
+  ): Promise<{ removed: boolean; version?: number }>;
   listDocuments(tenantId: string): Promise<KnowledgeDocument[]>;
   search(
     tenantId: string,
@@ -167,12 +172,12 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
             text: body.text,
             expectedVersion,
           });
-          await this.scheduleSync(store, 0);
+          await this.wakeNow(store);
           return json(doc);
         }
         if (request.method === 'DELETE' && docMatch) {
           const result = store.deleteDocument(decodeURIComponent(docMatch[1]), { expectedVersion });
-          await this.scheduleSync(store, 0);
+          await this.wakeNow(store);
           return json(result);
         }
         if (request.method === 'POST' && url.pathname === '/search') {
@@ -218,13 +223,23 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
     }
 
     /**
-     * Writes commit before their alarm is set, so a failure in between can
-     * leave work with no wakeup. Any request re-arms it.
+     * Called straight after a write commits, with no await in between, so
+     * the alarm write is coalesced with the write it follows. "Now" is
+     * always the earliest time, so no read of the current alarm is needed.
+     */
+    /** @internal */
+    async wakeNow(store: KnowledgeStore): Promise<void> {
+      if (store.hasVectors && store.pendingVectorWrites() > 0) await this.ctx.storage.setAlarm(Date.now());
+    }
+
+    /**
+     * A last resort for never-tried writes whose wakeup was lost. Rows that
+     * already failed keep the alarm's back-off: reads do not shorten it.
      */
     /** @internal */
     async ensureSyncScheduled(store: KnowledgeStore): Promise<void> {
-      if (!store.hasVectors || (await this.ctx.storage.getAlarm()) !== null) return;
-      if (store.pendingVectorWrites() > 0 || store.awaitingIndex() > 0) await this.ctx.storage.setAlarm(Date.now());
+      if (!store.hasVectors || store.freshVectorWrites() === 0) return;
+      if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now());
     }
   }
 

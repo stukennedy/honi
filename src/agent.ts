@@ -649,7 +649,9 @@ export function createAgent(config: AgentConfig) {
             buildPrompt({
               systemPrompt,
               history,
-              message: turnContext ? defuseContextMarkers(body.message) : body.message,
+              message: config.context?.some((p) => (p.placement ?? 'turn') === 'turn')
+                ? defuseContextMarkers(body.message)
+                : body.message,
               turnContext,
               cache: config.cache,
             }),

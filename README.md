@@ -245,6 +245,10 @@ carried over. Set `graph.tenantGraphs: 'shared'` to keep one graph across
 tenants, either when it holds no tenant data or when your tools scope it
 themselves.
 
+`semantic.model` picks the embedding model. Changing it on an existing index
+mixes vectors from two models that cannot be compared, so give the new model
+a new index.
+
 Without a resolver, semantic memory is scoped to the agent's own namespace
 (`agent:<name>`). Vectors written by earlier versions sit in the default
 namespace. Set `semantic.includeUnscoped: true` (with a metadata index on
@@ -325,10 +329,8 @@ How replacing and deleting documents works:
 - **Vector writes.** Writes to Vectorize are queued in an outbox inside the
   same transaction, then applied from the object's alarm and retried until they
   succeed. Each vector id hashes the tenant, so no two tenants' ids ever
-  collide in a shared index. A document reads `indexing` until the index's
-  `describe()` reports its last mutation as processed, and `ready` after that.
-  On a binding without `describe()`, it turns `ready` once Vectorize has
-  accepted the writes.
+  collide in a shared index. A document reads `indexing` until `getByIds`
+  returns every vector of its current version, and `ready` after that.
 - **Replays.** Pass `expectedVersion` to `putDocument` and `deleteDocument`
   so a late retry fails with 409 instead of undoing a newer write or bringing
   back a deleted document. `0` means "never stored". A delete is a version too,

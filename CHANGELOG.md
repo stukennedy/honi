@@ -35,7 +35,7 @@ context-provider hook, and a per-tenant knowledge base.
   - A Vectorize mirror is fed through a transactional outbox.
   - `expectedVersion` makes a replayed write or delete fail (409) instead of
     undoing a newer one.
-  - A document turns `ready` only once Vectorize reports it has applied the
+  - A document turns `ready` only once Vectorize returns all of the
     document's vectors.
   - Comes with a client and a context provider.
 - **`semantic.model`, `semantic.minScore` and `semantic.includeUnscoped`.**

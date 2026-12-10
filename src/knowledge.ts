@@ -81,10 +81,11 @@ export class VersionConflictError extends Error {
 /** Columns added after the table's first release; existing objects get them on start. */
 const ADDED_DOCUMENT_COLUMNS: Array<[string, string]> = [
   ['vectors_submitted_at', 'INTEGER'],
-  ['vectors_mutation_id', 'TEXT'],
 ];
 
 const RRF_K = 60;
+const APPLY_CHECK_DOCS = 20;
+const GET_BY_IDS_BATCH = 20;
 const CANDIDATES = 10;
 const EMBED_BATCH = 50;
 
@@ -253,7 +254,7 @@ export class KnowledgeStore {
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, version = excluded.version,
            content_hash = excluded.content_hash, status = excluded.status, chars = excluded.chars,
            chunk_count = excluded.chunk_count, updated_at = excluded.updated_at,
-           vectors_submitted_at = NULL, vectors_mutation_id = NULL`,
+           vectors_submitted_at = NULL`,
         input.id,
         input.name,
         version,
@@ -288,7 +289,7 @@ export class KnowledgeStore {
       const version = existing.version + 1;
       this.sql.exec(
         `UPDATE knowledge_documents SET status = 'deleted', version = ?, content_hash = '', chars = 0, chunk_count = 0,
-           updated_at = ?, vectors_submitted_at = NULL, vectors_mutation_id = NULL
+           updated_at = ?, vectors_submitted_at = NULL
          WHERE id = ?`,
         version,
         Date.now(),
@@ -492,10 +493,10 @@ export class KnowledgeStore {
       const ids = batch.map((r) => r.vector_id);
       try {
         const values = await this.embed(batch.map((r) => r.text));
-        const mutation = await vectors.index.upsert(
+        await vectors.index.upsert(
           batch.map((r, j) => ({ id: r.vector_id, values: values[j], namespace: vectors.namespace })),
         );
-        this.clearOutbox(ids, 'upsert', (mutation as { mutationId?: string } | undefined)?.mutationId);
+        this.clearOutbox(ids, 'upsert');
         upserted += batch.length;
       } catch (error) {
         this.recordFailure(ids, error);
@@ -517,59 +518,71 @@ export class KnowledgeStore {
 
   /**
    * Vectorize applies writes asynchronously: an accepted upsert is not yet
-   * searchable. A document turns `ready` once the index reports its last
-   * mutation as processed, or a processed time after that mutation was
-   * accepted. An index binding without `describe()` is taken at its word.
+   * searchable. A document turns `ready` once `getByIds` returns every
+   * vector of its current version. Ids are never reused, so presence means
+   * this version's writes were applied. A binding without `getByIds` is
+   * taken at its word.
    */
   private async markApplied(): Promise<void> {
-    const waiting = `status = 'indexing' AND vectors_submitted_at IS NOT NULL AND NOT EXISTS (
-      SELECT 1 FROM knowledge_vector_outbox o JOIN knowledge_chunks c ON c.vector_id = o.vector_id
-      WHERE c.doc_id = knowledge_documents.id AND o.op = 'upsert')`;
-    if (this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM knowledge_documents WHERE ${waiting}`).one().n === 0) {
-      return;
+    const waitingDocs = this.sql
+      .exec<{ id: string; version: number }>(
+        `SELECT id, version FROM knowledge_documents
+         WHERE status = 'indexing' AND vectors_submitted_at IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM knowledge_vector_outbox o JOIN knowledge_chunks c ON c.vector_id = o.vector_id
+           WHERE c.doc_id = knowledge_documents.id AND o.op = 'upsert')
+         ORDER BY updated_at LIMIT ?`,
+        APPLY_CHECK_DOCS,
+      )
+      .toArray();
+    if (waitingDocs.length === 0) return;
+    const index = this.options.vectors!.index as Partial<Pick<VectorizeIndex, 'getByIds'>>;
+    for (const doc of waitingDocs) {
+      const ids = this.sql
+        .exec<{ vector_id: string }>(
+          'SELECT vector_id FROM knowledge_chunks WHERE doc_id = ? AND version = ?',
+          doc.id,
+          doc.version,
+        )
+        .toArray()
+        .map((r) => r.vector_id);
+      let applied = true;
+      if (typeof index.getByIds === 'function') {
+        try {
+          for (let i = 0; i < ids.length && applied; i += GET_BY_IDS_BATCH) {
+            const batch = ids.slice(i, i + GET_BY_IDS_BATCH);
+            const found = await index.getByIds(batch);
+            applied = found.length === batch.length;
+          }
+        } catch (error) {
+          console.warn('[honi] Could not check knowledge vectors:', (error as Error).message);
+          return;
+        }
+      }
+      if (applied) {
+        this.sql.exec(
+          "UPDATE knowledge_documents SET status = 'ready' WHERE id = ? AND version = ? AND status = 'indexing'",
+          doc.id,
+          doc.version,
+        );
+      }
     }
-    const index = this.options.vectors!.index as Partial<Pick<VectorizeIndex, 'describe'>>;
-    if (typeof index.describe !== 'function') {
-      this.sql.exec(`UPDATE knowledge_documents SET status = 'ready' WHERE ${waiting}`);
-      return;
-    }
-    let processedAt: number;
-    let processedMutation: string | undefined;
-    try {
-      const info = (await index.describe()) as unknown as {
-        processedUpToDatetime?: string | number;
-        processedUpToMutation?: string | number;
-      };
-      processedAt = new Date(info.processedUpToDatetime ?? NaN).getTime();
-      processedMutation = info.processedUpToMutation === undefined ? undefined : String(info.processedUpToMutation);
-    } catch (error) {
-      console.warn('[honi] Could not read the knowledge index state:', (error as Error).message);
-      return;
-    }
-    this.sql.exec(
-      `UPDATE knowledge_documents SET status = 'ready'
-       WHERE ${waiting} AND ((vectors_mutation_id IS NOT NULL AND vectors_mutation_id = ?) OR vectors_submitted_at <= ?)`,
-      processedMutation ?? null,
-      Number.isFinite(processedAt) ? processedAt : -1,
-    );
   }
 
   /** Clear rows only while they still ask for `op`: a supersede during the await re-queued them as something else. */
-  private clearOutbox(ids: string[], op: 'upsert' | 'delete', mutationId?: string): void {
+  private clearOutbox(ids: string[], op: 'upsert' | 'delete'): void {
     this.storage.transactionSync(() => {
       for (const id of ids) {
         this.sql.exec('DELETE FROM knowledge_vector_outbox WHERE vector_id = ? AND op = ?', id, op);
       }
       if (op === 'upsert') {
         this.sql.exec(
-          `UPDATE knowledge_documents SET vectors_submitted_at = ?, vectors_mutation_id = ?
+          `UPDATE knowledge_documents SET vectors_submitted_at = ?
            WHERE status = 'indexing' AND EXISTS (
              SELECT 1 FROM knowledge_chunks c
              WHERE c.doc_id = knowledge_documents.id AND c.version = knowledge_documents.version
                AND c.vector_id IN (SELECT value FROM json_each(?))
            )`,
           Date.now(),
-          mutationId ?? null,
           JSON.stringify(ids),
         );
         this.sql.exec(
