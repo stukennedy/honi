@@ -42,8 +42,8 @@ function splitLong(paragraph: string, maxChars: number): string[] {
  * the heading it sits under, so a hit can be cited by section.
  */
 export function chunkText(text: string, options: ChunkOptions = {}): TextChunk[] {
-  const target = options.targetChars ?? 1200;
-  const max = Math.max(options.maxChars ?? 2000, target);
+  const max = Math.max(1, options.maxChars ?? Math.max(2000, options.targetChars ?? 0));
+  const target = Math.min(options.targetChars ?? 1200, max);
   const chunks: TextChunk[] = [];
   let label = '';
   let current: string[] = [];
