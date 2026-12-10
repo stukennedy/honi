@@ -5,6 +5,35 @@
  */
 export const TENANT_HEADER = 'x-honi-tenant';
 
+/** The thread id as the Worker resolved it, set beside the tenant on every forwarded request. */
+export const THREAD_HEADER = 'x-honi-thread';
+
+/**
+ * Header values are trimmed and must be ASCII, so ids cross the Worker → DO
+ * hop percent-encoded: `"acme "` and `"acme"` stay two tenants, and a
+ * thread id like `会話` survives.
+ */
+export function encodeHeaderId(id: string): string {
+  return encodeURIComponent(id);
+}
+
+export function decodeHeaderId(value: string | null): string | undefined {
+  if (value === null) return undefined;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The key a thread's rows are stored under in shared stores (D1 episodic
+ * memory): the same string as its Durable Object name, so two tenants'
+ * threads with the same id never share rows.
+ */
+export const scopedThreadKey = (threadId: string, tenantId?: string): string =>
+  agentObjectName(threadId, tenantId);
+
 export type TenantResolver = (
   request: Request,
   env: Record<string, unknown>,
@@ -45,8 +74,9 @@ export function forwardToAgent(
 ): Request {
   const headers = new Headers(request.headers);
   headers.delete(TENANT_HEADER);
-  if (init.tenantId !== undefined) headers.set(TENANT_HEADER, init.tenantId);
-  headers.set('x-thread-id', init.threadId);
+  headers.delete(THREAD_HEADER);
+  if (init.tenantId !== undefined) headers.set(TENANT_HEADER, encodeHeaderId(init.tenantId));
+  headers.set(THREAD_HEADER, encodeHeaderId(init.threadId));
   const method = init.method ?? request.method;
   const body =
     init.body !== undefined ? init.body : method === 'GET' || method === 'HEAD' ? null : request.body;

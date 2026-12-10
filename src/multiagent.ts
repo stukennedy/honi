@@ -1,4 +1,4 @@
-import { TENANT_HEADER, agentObjectName } from './tenancy.js';
+import { TENANT_HEADER, THREAD_HEADER, agentObjectName, encodeHeaderId } from './tenancy.js';
 
 /**
  * Multi-Agent Orchestration
@@ -22,8 +22,9 @@ export interface AgentReference {
 
 function agentRequest(agent: AgentReference, threadId: string, url: string, init: RequestInit = {}): Request {
   const headers = new Headers(init.headers);
-  headers.set('x-thread-id', threadId);
-  if (agent.tenantId !== undefined) headers.set(TENANT_HEADER, agent.tenantId);
+  headers.set('x-thread-id', encodeHeaderId(threadId));
+  headers.set(THREAD_HEADER, encodeHeaderId(threadId));
+  if (agent.tenantId !== undefined) headers.set(TENANT_HEADER, encodeHeaderId(agent.tenantId));
   return new Request(url, { ...init, headers });
 }
 
@@ -88,10 +89,7 @@ export async function routeToAgent(
   
   const response = await stub.fetch(agentRequest(agent, threadId, 'https://agent/chat', {
     method: 'POST',
-    headers: { 
-      'content-type': 'application/json',
-      'x-thread-id': threadId,
-    },
+    headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ message }),
   }));
 

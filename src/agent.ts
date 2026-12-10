@@ -15,7 +15,15 @@ import { ThreadMemory } from './memory.js';
 import { EpisodicMemory } from './episodic.js';
 import { SemanticMemory } from './semantic.js';
 import { gatherContext } from './context.js';
-import { TENANT_HEADER, agentObjectName, forwardToAgent, vectorNamespace } from './tenancy.js';
+import {
+  TENANT_HEADER,
+  THREAD_HEADER,
+  agentObjectName,
+  decodeHeaderId,
+  forwardToAgent,
+  scopedThreadKey,
+  vectorNamespace,
+} from './tenancy.js';
 import { GraphMemory } from './graph.js';
 import { RecursiveMemory } from './recursive.js';
 import { measurePhase, ObservabilityCollector } from './observability.js';
@@ -207,6 +215,7 @@ export function createAgent(config: AgentConfig) {
     /** Graph memory — also accessible from tool handlers via ToolContext. */
     graph: GraphMemory | null = null;
     /** @internal */ recursive: RecursiveMemory | null = null;
+    /** @internal */ graphOptions: Omit<ConstructorParameters<typeof GraphMemory>[0], 'graphId'> | null = null;
     /** @internal */ env: Record<string, unknown>;
     /** @internal */ collector: ObservabilityCollector | undefined;
 
@@ -261,11 +270,8 @@ export function createAgent(config: AgentConfig) {
           const fetcher = this.env[graphCfg.binding] as
             { fetch: (req: Request) => Promise<Response> } | undefined;
           if (fetcher) {
-            this.graph = new GraphMemory({
-              graphId: graphCfg.graphId,
-              fetcher,
-              apiKey,
-            });
+            this.graphOptions = { fetcher, apiKey };
+            this.graph = new GraphMemory({ graphId: graphCfg.graphId, ...this.graphOptions });
           } else {
             console.warn(
               `[honi] Graph memory enabled but service binding "${graphCfg.binding}" not found.`,
@@ -275,11 +281,8 @@ export function createAgent(config: AgentConfig) {
           // HTTP transport
           const url = this.env[graphCfg.urlEnvVar] as string | undefined;
           if (url) {
-            this.graph = new GraphMemory({
-              graphId: graphCfg.graphId,
-              url,
-              apiKey,
-            });
+            this.graphOptions = { url, apiKey };
+            this.graph = new GraphMemory({ graphId: graphCfg.graphId, ...this.graphOptions });
           } else {
             console.warn(
               `[honi] Graph memory enabled but env var "${graphCfg.urlEnvVar}" not found.`,
@@ -301,10 +304,19 @@ export function createAgent(config: AgentConfig) {
 
     async fetch(request: Request): Promise<Response> {
       const threadId =
+        decodeHeaderId(request.headers.get(THREAD_HEADER)) ??
         request.headers.get('x-thread-id') ??
         new URL(request.url).searchParams.get('threadId') ??
         'default';
-      const tenantId = request.headers.get(TENANT_HEADER) ?? undefined;
+      const tenantId = decodeHeaderId(request.headers.get(TENANT_HEADER));
+      const threadKey = scopedThreadKey(threadId, tenantId);
+      const graph =
+        tenantId === undefined || !this.graph || !this.graphOptions
+          ? this.graph
+          : new GraphMemory({
+              graphId: `${config.memory!.graph!.graphId}:tenant:${encodeURIComponent(tenantId)}`,
+              ...this.graphOptions,
+            });
       if (config.resolveTenant && tenantId === undefined) {
         return new Response(JSON.stringify({ error: 'Tenant not resolved' }), {
           status: 403,
@@ -322,7 +334,7 @@ export function createAgent(config: AgentConfig) {
       if (request.method === 'DELETE') {
         await this.memory.clear();
         if (this.episodic) {
-          await this.episodic.clear(config.name, threadId);
+          await this.episodic.clear(config.name, threadKey);
         }
         // Recursive memory uses DO storage — cleared automatically with memory.clear()
         return new Response(JSON.stringify({ ok: true }), {
@@ -333,7 +345,13 @@ export function createAgent(config: AgentConfig) {
       // POST /mcp — MCP server endpoint
       const url = new URL(request.url);
       if (request.method === 'POST' && url.pathname.endsWith('/mcp')) {
-        const mcpServer = createMcpServer(config.tools ?? []);
+        const mcpServer = createMcpServer(config.tools ?? [], {
+          graph: graph ?? undefined,
+          recursive: this.recursive ?? undefined,
+          env: this.env,
+          tenantId,
+          threadId,
+        });
         return mcpServer.handleHttp(request);
       }
 
@@ -397,7 +415,7 @@ export function createAgent(config: AgentConfig) {
 
         // Build tool context (graph + recursive + env available to all tool handlers)
         const toolCtx: ToolContext = {
-          graph: this.graph ?? undefined,
+          graph: graph ?? undefined,
           recursive: this.recursive ?? undefined,
           env: this.env,
           tenantId,
@@ -453,7 +471,7 @@ export function createAgent(config: AgentConfig) {
                 limit: episodicLimit,
               },
             },
-            () => this.episodic!.load(config.name, threadId, episodicLimit),
+            () => this.episodic!.load(config.name, threadKey, episodicLimit),
           );
         } else if (config.memory?.enabled) {
           history = await measurePhase(
@@ -483,7 +501,12 @@ export function createAgent(config: AgentConfig) {
               threadId,
               metadata: { phase: 'memory.semantic.search', topK },
             },
-            () => this.semantic!.search(body.message, topK, undefined, semanticNamespace),
+            async () => {
+              const scoped = await this.semantic!.search(body.message, topK, undefined, semanticNamespace);
+              if (!config.memory?.semantic?.includeUnscoped || config.resolveTenant) return scoped;
+              const legacy = await this.semantic!.search(body.message, topK, { agent: config.name });
+              return [...scoped, ...legacy].sort((a, b) => b.score - a.score).slice(0, topK);
+            },
           );
           if (results.length > 0) {
             const contextLines = results.map(
@@ -551,7 +574,7 @@ export function createAgent(config: AgentConfig) {
 
         // Graph context: expand semantic hits + any entity IDs in the user message metadata
         // Graph context is prepended before semantic context so it appears earliest in the prompt
-        if (this.graph) {
+        if (graph) {
           const graphCfg = config.memory?.graph;
           const maxEntities = graphCfg?.maxContextEntities ?? 5;
           const contextDepth = graphCfg?.contextDepth ?? 1;
@@ -571,7 +594,7 @@ export function createAgent(config: AgentConfig) {
                   contextDepth,
                 },
               },
-              () => this.graph!.toContext(entityIds, contextDepth),
+              () => graph.toContext(entityIds, contextDepth),
             );
             if (graphContext) {
               systemPrompt = graphContext + '\n\n' + systemPrompt;
@@ -765,7 +788,7 @@ export function createAgent(config: AgentConfig) {
                           messageCount: newMessages.length,
                         },
                       },
-                      () => this.episodic!.append(config.name, threadId, newMessages),
+                      () => this.episodic!.append(config.name, threadKey, newMessages),
                     );
                   }
 
@@ -951,7 +974,7 @@ export function createAgent(config: AgentConfig) {
   ): Promise<Response> => (routed instanceof Response ? routed : routed.stub.fetch(routed.request));
 
   app.post('/chat', async (c) => {
-    const threadId = c.req.header('x-thread-id') ?? 'default';
+    const threadId = c.req.header('x-thread-id') ?? c.req.query('threadId') ?? 'default';
     return send(await routeToThread(c.req.raw, c.env as Record<string, unknown>, threadId));
   });
 
@@ -1013,12 +1036,10 @@ export function createAgent(config: AgentConfig) {
     }
 
     const threadId = c.req.header('x-thread-id') ?? c.req.query('threadId') ?? 'default';
-    const body = await c.req.text();
     return send(
       await routeToThread(c.req.raw, c.env as Record<string, unknown>, threadId, {
         url: 'https://do/mcp',
         method: 'POST',
-        body,
       }),
     );
   });
@@ -1029,6 +1050,9 @@ export function createAgent(config: AgentConfig) {
   app.get('/mcp/tools', async (c) => {
     if (mcpUnauthorized(c.env as Record<string, unknown>, c.req.header('Authorization') ?? '')) {
       return c.json({ error: 'Unauthorized' }, 401);
+    }
+    if (config.resolveTenant && !(await config.resolveTenant(c.req.raw, c.env as Record<string, unknown>))) {
+      return c.json({ error: 'Tenant not resolved' }, 403);
     }
     const mcpServer = createMcpServer(config.tools ?? []);
     return c.json({ tools: mcpServer.tools });

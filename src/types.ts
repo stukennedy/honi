@@ -82,11 +82,20 @@ export interface SemanticConfig {
   topK?: number;
   /**
    * Workers AI embedding model. Its output dimensions must match the index's.
-   * Defaults to `@cf/baai/bge-base-en-v1.5` (768 dimensions).
+   * Defaults to `@cf/baai/bge-base-en-v1.5` (768 dimensions). Changing it
+   * needs a new index: vectors from two models are not comparable.
    */
   model?: string;
   /** Results scoring at or below this are not injected. Defaults to 0.7. */
   minScore?: number;
+  /**
+   * Also search vectors written before honidev scoped semantic memory to a
+   * namespace (they sit in the index's default namespace), filtered to this
+   * agent's `agent` metadata. Needs a metadata index on `agent`. A
+   * transition aid for agents without `resolveTenant`; ignored when one is
+   * set, since unscoped vectors carry no tenant.
+   */
+  includeUnscoped?: boolean;
 }
 
 export interface GraphConfig {

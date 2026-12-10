@@ -2,7 +2,9 @@ import { describe, expect, it } from 'bun:test';
 import { createAgent } from '../src/agent.js';
 import { routeToAgent } from '../src/multiagent.js';
 import { SemanticMemory } from '../src/semantic.js';
-import { TENANT_HEADER, agentObjectName, vectorNamespace } from '../src/tenancy.js';
+import { TENANT_HEADER, THREAD_HEADER, agentObjectName, decodeHeaderId, vectorNamespace } from '../src/tenancy.js';
+import { tool } from '../src/tool.js';
+import { z } from 'zod';
 
 function fakeStorage(): DurableObjectStorage {
   const values = new Map<string, unknown>();
@@ -161,7 +163,7 @@ describe('Worker routes resolve the tenant', () => {
       {} as ExecutionContext,
     );
     expect(requests[0].method).toBe('DELETE');
-    expect(requests[0].headers.get('x-thread-id')).toBe('t9');
+    expect(requests[0].headers.get(THREAD_HEADER)).toBe('t9');
     expect(requests[0].headers.get(TENANT_HEADER)).toBe('acme');
   });
 
@@ -252,5 +254,185 @@ describe('SemanticMemory options', () => {
     const results = await memory.search('q', 3, undefined, 'tenant:acme');
     expect(results.map((r) => r.text)).toEqual(['kept']);
     expect(vec.queries[0].namespace).toBe('tenant:acme');
+  });
+});
+
+function doRequest(init: { tenant?: string; thread?: string; body?: unknown; url?: string }) {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (init.tenant !== undefined) headers[TENANT_HEADER] = encodeURIComponent(init.tenant);
+  if (init.thread !== undefined) headers[THREAD_HEADER] = encodeURIComponent(init.thread);
+  return new Request(init.url ?? 'https://do/', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(init.body ?? { message: 'When do you open?' }),
+  });
+}
+
+describe('review fixes: tenant identity survives the hop', () => {
+  it('keeps tenants that differ only by whitespace apart, end to end', async () => {
+    const { ns, requests } = fakeNamespace();
+    const agent = createAgent({
+      name: 'support',
+      model: 'm',
+      resolveTenant: (r) => r.headers.get('x-org') === 'padded' ? 'acme ' : 'acme',
+    });
+    for (const org of ['padded', 'plain']) {
+      await agent.fetch(
+        new Request('https://w/chat', { method: 'POST', headers: { 'x-org': org }, body: '{}' }),
+        { AGENT: ns } as never,
+        {} as ExecutionContext,
+      );
+    }
+    const tenants = requests.map((r) => decodeHeaderId(r.headers.get(TENANT_HEADER)));
+    expect(tenants).toEqual(['acme ', 'acme']);
+  });
+
+  it('forwards a non-ASCII thread id instead of throwing', async () => {
+    const { ns, names, requests } = fakeNamespace();
+    const agent = createAgent({ name: 'support', model: 'm' });
+    const response = await agent.fetch(
+      new Request(`https://w/history?threadId=${encodeURIComponent('会話')}`),
+      { AGENT: ns } as never,
+      {} as ExecutionContext,
+    );
+    expect(response.status).toBe(200);
+    expect(names).toEqual(['会話']);
+    expect(decodeHeaderId(requests[0].headers.get(THREAD_HEADER))).toBe('会話');
+  });
+
+  it('honours POST /chat?threadId= as before', async () => {
+    const { ns, names, requests } = fakeNamespace();
+    const agent = createAgent({ name: 'support', model: 'm' });
+    await agent.fetch(
+      new Request('https://w/chat?threadId=t1', { method: 'POST', body: '{}' }),
+      { AGENT: ns } as never,
+      {} as ExecutionContext,
+    );
+    expect(names).toEqual(['t1']);
+    expect(requests[0].headers.get(THREAD_HEADER)).toBe('t1');
+  });
+});
+
+describe('review fixes: every memory and tool path is tenant scoped', () => {
+  it('keys episodic rows by tenant and thread, so equal thread ids never share history', async () => {
+    const { ai } = fakeAi();
+    const agent = createAgent({
+      name: 'support',
+      model: 'google/gemini-3.5-flash-lite',
+      memory: { episodic: { enabled: true } },
+      resolveTenant: () => 'unused-in-do',
+    });
+    const calls: Array<[string, string, string]> = [];
+    const episodic = {
+      load: async (agentName: string, thread: string) => (calls.push(['load', agentName, thread]), []),
+      append: async (agentName: string, thread: string) => void calls.push(['append', agentName, thread]),
+      clear: async (agentName: string, thread: string) => void calls.push(['clear', agentName, thread]),
+    };
+    for (const tenant of ['acme', 'globex']) {
+      const state = { storage: fakeStorage(), waitUntil: () => {} } as unknown as DurableObjectState;
+      const instance = new agent.DurableObject(state, { AI: ai });
+      instance.episodic = episodic as never;
+      await (await instance.fetch(doRequest({ tenant, thread: 'default' }))).text();
+      await instance.fetch(
+        new Request('https://do/history', {
+          method: 'DELETE',
+          headers: { [TENANT_HEADER]: tenant, [THREAD_HEADER]: 'default' },
+        }),
+      );
+    }
+    const keys = calls.map(([op, , thread]) => `${op}:${thread}`);
+    expect(keys).toEqual([
+      `load:${agentObjectName('default', 'acme')}`,
+      `append:${agentObjectName('default', 'acme')}`,
+      `clear:${agentObjectName('default', 'acme')}`,
+      `load:${agentObjectName('default', 'globex')}`,
+      `append:${agentObjectName('default', 'globex')}`,
+      `clear:${agentObjectName('default', 'globex')}`,
+    ]);
+  });
+
+  it('gives each tenant its own graph', async () => {
+    const urls: string[] = [];
+    const fetcher = {
+      fetch: async (r: Request) => (urls.push(new URL(r.url).pathname), Response.json({ nodes: [] })),
+    };
+    const seen: string[] = [];
+    const agent = createAgent({
+      name: 'support',
+      model: 'm',
+      memory: { graph: { enabled: true, graphId: 'business', binding: 'GRAPH' } },
+      resolveTenant: () => 'x',
+      tools: [
+        tool({
+          name: 'list',
+          description: 'list nodes',
+          input: z.object({}),
+          handler: async (_args, ctx) => {
+            await ctx!.graph!.listNodes();
+            seen.push(String(ctx!.tenantId));
+            return 'ok';
+          },
+        }),
+      ],
+    });
+    for (const tenant of ['acme', 'globex']) {
+      const state = { storage: fakeStorage(), waitUntil: () => {} } as unknown as DurableObjectState;
+      const instance = new agent.DurableObject(state, { GRAPH: fetcher });
+      const response = await instance.fetch(
+        doRequest({
+          tenant,
+          thread: 't',
+          url: 'https://do/mcp',
+          body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list', arguments: {} } },
+        }),
+      );
+      await response.text();
+    }
+    expect(seen).toEqual(['acme', 'globex']);
+    expect(urls[0]).not.toBe(urls[1]);
+    expect(urls[0]).toContain('acme');
+    expect(urls[1]).toContain('globex');
+  });
+
+  it('refuses GET /mcp/tools to a request with no tenant', async () => {
+    const agent = createAgent({ name: 'support', model: 'm', resolveTenant: () => null });
+    const response = await agent.fetch(
+      new Request('https://w/mcp/tools'),
+      {} as never,
+      {} as ExecutionContext,
+    );
+    expect(response.status).toBe(403);
+  });
+
+  it('lets a resolver read the body of POST /mcp, and still forwards it', async () => {
+    const { ns, requests } = fakeNamespace();
+    const agent = createAgent({
+      name: 'support',
+      model: 'm',
+      resolveTenant: async (r) => ((await r.clone().json()) as { org: string }).org,
+    });
+    const response = await agent.fetch(
+      new Request('https://w/mcp', { method: 'POST', body: JSON.stringify({ org: 'acme' }) }),
+      { AGENT: ns } as never,
+      {} as ExecutionContext,
+    );
+    expect(response.status).toBe(200);
+    expect(decodeHeaderId(requests[0].headers.get(TENANT_HEADER))).toBe('acme');
+    expect(await requests[0].json()).toEqual({ org: 'acme' });
+  });
+
+  it('can also search pre-namespace vectors while an agent without tenancy migrates', async () => {
+    const { ai } = fakeAi();
+    const vec = fakeVectorize([{ score: 0.9, metadata: { text: 'old fact' } }]);
+    const agent = createAgent({
+      name: 'support',
+      model: 'google/gemini-3.5-flash-lite',
+      memory: { semantic: { enabled: true, includeUnscoped: true } },
+    });
+    const state = { storage: fakeStorage(), waitUntil: () => {} } as unknown as DurableObjectState;
+    const instance = new agent.DurableObject(state, { AI: ai, VECTORIZE: vec.index });
+    await (await instance.fetch(doRequest({ thread: 't1' }))).text();
+    expect(vec.queries.map((q) => q.namespace)).toEqual(['agent:support', undefined]);
+    expect(vec.queries[1].filter).toEqual({ agent: 'support' });
   });
 });
