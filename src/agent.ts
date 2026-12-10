@@ -14,7 +14,7 @@ import { resolveModel } from './providers.js';
 import { ThreadMemory } from './memory.js';
 import { EpisodicMemory } from './episodic.js';
 import { SemanticMemory } from './semantic.js';
-import { gatherContext } from './context.js';
+import { TURN_CONTEXT_NOTE, gatherContext } from './context.js';
 import {
   TENANT_HEADER,
   THREAD_HEADER,
@@ -311,7 +311,7 @@ export function createAgent(config: AgentConfig) {
       const tenantId = decodeHeaderId(request.headers.get(TENANT_HEADER));
       const threadKey = scopedThreadKey(threadId, tenantId);
       const graph =
-        tenantId === undefined || !this.graph || !this.graphOptions
+        tenantId === undefined || !this.graph || !this.graphOptions || config.memory?.graph?.tenantGraphs === 'shared'
           ? this.graph
           : new GraphMemory({
               graphId: `${config.memory!.graph!.graphId}:tenant:${encodeURIComponent(tenantId)}`,
@@ -503,7 +503,7 @@ export function createAgent(config: AgentConfig) {
             },
             async () => {
               const scoped = await this.semantic!.search(body.message, topK, undefined, semanticNamespace);
-              if (!config.memory?.semantic?.includeUnscoped || config.resolveTenant) return scoped;
+              if (!config.memory?.semantic?.includeUnscoped || tenantId !== undefined) return scoped;
               const legacy = await this.semantic!.search(body.message, topK, { agent: config.name });
               return [...scoped, ...legacy].sort((a, b) => b.score - a.score).slice(0, topK);
             },
@@ -626,6 +626,9 @@ export function createAgent(config: AgentConfig) {
                 ...(o.text ? { chars: o.text.length } : {}),
               },
             });
+          }
+          if (config.context!.some((p) => (p.placement ?? 'turn') === 'turn')) {
+            systemPrompt = systemPrompt ? `${systemPrompt}\n\n${TURN_CONTEXT_NOTE}` : TURN_CONTEXT_NOTE;
           }
           if (gathered.system) systemPrompt = systemPrompt ? `${systemPrompt}\n\n${gathered.system}` : gathered.system;
           turnContext = gathered.turn;

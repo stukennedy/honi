@@ -27,10 +27,16 @@ context-provider hook, and a per-tenant knowledge base.
   - `turn` blocks ride in the user message and are never persisted, so the
     prompt cache keeps working.
   - `system` blocks join the system prompt.
+  - Turn blocks carry a per-turn random id, and the system prompt marks them
+    as data, never instructions.
 - **`createKnowledgeBase` / `KnowledgeStore`.** Per-tenant document storage.
   - SQLite plus FTS5 in a Durable Object is the source of truth: versioned
     documents, delete-by-document, hybrid search by reciprocal rank.
   - A Vectorize mirror is fed through a transactional outbox.
+  - `expectedVersion` makes a replayed write or delete fail (409) instead of
+    undoing a newer one.
+  - A document turns `ready` only once Vectorize reports it has applied the
+    document's vectors.
   - Comes with a client and a context provider.
 - **`semantic.model`, `semantic.minScore` and `semantic.includeUnscoped`.**
   Embedding model, score threshold, and a transition aid for vectors written
@@ -47,8 +53,10 @@ context-provider hook, and a per-tenant knowledge base.
 - **Semantic memory.** Existing vectors sit in the default namespace and are no
   longer searched. Set `semantic.includeUnscoped: true` while you migrate; it
   also needs a metadata index on `agent`.
-- **Thread history.** Turning on `resolveTenant` moves every thread to a new
-  Durable Object name, so existing thread history is not carried over.
+- **Thread history and graphs.** Turning on `resolveTenant` moves every thread
+  to a new Durable Object name and every episodic row to a new thread key, and
+  gives each tenant its own graph (`graph.tenantGraphs: 'shared'` keeps one
+  graph). Existing history is not carried over.
 
 ## 1.0.0 — 2026-08-31
 

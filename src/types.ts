@@ -131,6 +131,12 @@ export interface GraphConfig {
    * Guards against very large context blocks. Defaults to 5.
    */
   maxContextEntities?: number;
+  /**
+   * With `resolveTenant`: `separate` (default) gives each tenant the graph
+   * `<graphId>:tenant:<id>`; `shared` keeps one graph for every tenant, for
+   * a graph that holds no tenant data or that your tools scope themselves.
+   */
+  tenantGraphs?: 'separate' | 'shared';
 }
 
 export interface RecursiveConfig {

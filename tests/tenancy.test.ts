@@ -436,3 +436,53 @@ describe('review fixes: every memory and tool path is tenant scoped', () => {
     expect(vec.queries[1].filter).toEqual({ agent: 'support' });
   });
 });
+
+describe('review fixes: part 2', () => {
+  it('never searches unscoped vectors on a tenant-scoped call, even on an agent without a resolver', async () => {
+    const { ai } = fakeAi();
+    const vec = fakeVectorize();
+    const agent = createAgent({
+      name: 'support',
+      model: 'google/gemini-3.5-flash-lite',
+      memory: { semantic: { enabled: true, includeUnscoped: true } },
+    });
+    const state = { storage: fakeStorage(), waitUntil: () => {} } as unknown as DurableObjectState;
+    const instance = new agent.DurableObject(state, { AI: ai, VECTORIZE: vec.index });
+    await (await instance.fetch(doRequest({ tenant: 'acme', thread: 't1' }))).text();
+    expect(vec.queries.map((q) => q.namespace)).toEqual(['tenant:acme']);
+  });
+
+  it('keeps one graph for every tenant when tenantGraphs is shared', async () => {
+    const urls: string[] = [];
+    const fetcher = {
+      fetch: async (r: Request) => (urls.push(new URL(r.url).pathname), Response.json({ nodes: [] })),
+    };
+    const agent = createAgent({
+      name: 'support',
+      model: 'm',
+      memory: { graph: { enabled: true, graphId: 'catalogue', binding: 'GRAPH', tenantGraphs: 'shared' } },
+      resolveTenant: () => 'x',
+      tools: [
+        tool({
+          name: 'list',
+          description: 'list nodes',
+          input: z.object({}),
+          handler: async (_args, ctx) => (await ctx!.graph!.listNodes(), 'ok'),
+        }),
+      ],
+    });
+    const state = { storage: fakeStorage(), waitUntil: () => {} } as unknown as DurableObjectState;
+    const instance = new agent.DurableObject(state, { GRAPH: fetcher });
+    await (
+      await instance.fetch(
+        doRequest({
+          tenant: 'acme',
+          thread: 't',
+          url: 'https://do/mcp',
+          body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list', arguments: {} } },
+        }),
+      )
+    ).text();
+    expect(urls[0]).toContain('/graphs/catalogue/');
+  });
+});

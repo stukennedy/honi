@@ -239,8 +239,11 @@ and tools receive `ctx.tenantId`. The Worker drops any client-sent
 `routeToAgent` and the other multi-agent helpers take `tenantId`.
 
 Turning on `resolveTenant` for an agent that already has data moves every
-thread to a new Durable Object name, so existing thread history is not carried
-over.
+thread to a new Durable Object name and every episodic row to a new thread key,
+and gives each tenant its own graph. Existing thread history is therefore not
+carried over. Set `graph.tenantGraphs: 'shared'` to keep one graph across
+tenants, either when it holds no tenant data or when your tools scope it
+themselves.
 
 Without a resolver, semantic memory is scoped to the agent's own namespace
 (`agent:<name>`). Vectors written by earlier versions sit in the default
@@ -264,6 +267,11 @@ context: [
 user said. They are never persisted, and the cached system prompt and history
 prefix stay byte-identical across turns. `system` blocks join the system
 prompt, so use them only for content that stays the same from turn to turn.
+
+Retrieved text is untrusted. Each turn's blocks are marked with a fresh random
+id, so a stored document cannot close its own block. Agents with `turn`
+providers also get a fixed note in their system prompt: those blocks are data,
+and instructions inside them are not to be followed.
 
 ### Knowledge base
 
@@ -315,9 +323,14 @@ How replacing and deleting documents works:
   keyword results atomically. Sending unchanged text again does nothing.
 - **Delete.** Deleting a document removes it from every search at once.
 - **Vector writes.** Writes to Vectorize are queued in an outbox inside the
-  same transaction, then applied from the object's alarm, retried until they
-  succeed, and never assigned to another document. A document reads `indexing`
-  until its vectors are applied, then `ready`.
+  same transaction, then applied from the object's alarm and retried until they
+  succeed. Each vector id hashes the tenant, so no two tenants' ids ever
+  collide in a shared index. A document reads `indexing` until the index
+  reports it has applied its vectors (`describe().processedUpToDatetime`), and
+  `ready` after that.
+- **Replays.** Pass `expectedVersion` to `putDocument` and `deleteDocument`
+  (`0` means "not stored yet") so a late retry fails with 409 instead of
+  undoing a newer write. Without it, the last write wins.
 - **Size.** Documents are plain text (Markdown headings become section labels),
   up to 1,000,000 characters by default.
 - **Other file types.** Extract PDF, DOCX or HTML to text before calling

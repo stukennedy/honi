@@ -62,13 +62,25 @@ export interface SyncResult {
   deleted: number;
   /** Outbox rows still waiting, including any that failed this time. */
   pending: number;
+  /** Documents whose vectors Vectorize has accepted but not yet made searchable. */
+  awaitingIndex: number;
 }
 
 export const DEFAULT_KNOWLEDGE_EMBEDDING_MODEL = '@cf/baai/bge-m3';
+export class VersionConflictError extends Error {
+  constructor(
+    readonly docId: string,
+    readonly expectedVersion: number,
+    readonly currentVersion: number,
+  ) {
+    super(`Document "${docId}" is at version ${currentVersion}, not ${expectedVersion}`);
+    this.name = 'VersionConflictError';
+  }
+}
+
 const RRF_K = 60;
 const CANDIDATES = 10;
 const EMBED_BATCH = 50;
-const VECTOR_ID_MAX_BYTES = 64;
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS knowledge_documents (
@@ -79,7 +91,8 @@ const SCHEMA = [
     status TEXT NOT NULL,
     chars INTEGER NOT NULL,
     chunk_count INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    vectors_submitted_at INTEGER
   )`,
   `CREATE TABLE IF NOT EXISTS knowledge_chunks (
     id INTEGER PRIMARY KEY,
@@ -171,8 +184,17 @@ export class KnowledgeStore {
    * once. The previous version's chunks go in the same transaction, so a
    * search sees either the old text or the new, never both or neither.
    * Re-sending unchanged text is a no-op.
+   *
+   * Without `expectedVersion` the last write wins. Pass the version the
+   * caller last saw (0 for "not stored yet") so a late retry of an older
+   * write fails with `VersionConflictError` instead of undoing a newer one.
    */
-  async putDocument(input: { id: string; name: string; text: string }): Promise<KnowledgeDocument> {
+  async putDocument(input: {
+    id: string;
+    name: string;
+    text: string;
+    expectedVersion?: number;
+  }): Promise<KnowledgeDocument> {
     const max = this.options.maxDocumentChars ?? 1_000_000;
     if (!input.id) throw new Error('Document id is required');
     if (input.text.length > max) throw new Error(`Document is ${input.text.length} characters; the limit is ${max}`);
@@ -185,7 +207,11 @@ export class KnowledgeStore {
       const existing = this.sql
         .exec<DocRow>('SELECT * FROM knowledge_documents WHERE id = ?', input.id)
         .toArray()[0];
-      if (existing && existing.status !== 'deleted' && existing.content_hash === hash) return toDocument(existing);
+      const live = existing && existing.status !== 'deleted' ? existing : undefined;
+      if (live && live.content_hash === hash) return toDocument(live);
+      if (input.expectedVersion !== undefined && input.expectedVersion !== (live?.version ?? 0)) {
+        throw new VersionConflictError(input.id, input.expectedVersion, live?.version ?? 0);
+      }
 
       const version = (existing?.version ?? 0) + 1;
       if (existing) this.retireChunks(input.id);
@@ -214,7 +240,8 @@ export class KnowledgeStore {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name, version = excluded.version,
            content_hash = excluded.content_hash, status = excluded.status, chars = excluded.chars,
-           chunk_count = excluded.chunk_count, updated_at = excluded.updated_at`,
+           chunk_count = excluded.chunk_count, updated_at = excluded.updated_at,
+           vectors_submitted_at = NULL`,
         input.id,
         input.name,
         version,
@@ -234,12 +261,18 @@ export class KnowledgeStore {
    * Remove a document from every search at once. Its vectors are deleted by
    * the next `syncVectors`. The row stays as a tombstone so a later upload
    * under the same id never reuses a version number, or a vector id.
+   * With `expectedVersion`, a replayed delete cannot remove a later upload.
    */
-  deleteDocument(id: string): { removed: boolean } {
+  deleteDocument(id: string, options: { expectedVersion?: number } = {}): { removed: boolean } {
     return this.storage.transactionSync(() => {
       const existing = this.sql
         .exec<DocRow>('SELECT * FROM knowledge_documents WHERE id = ?', id)
         .toArray()[0];
+      const liveVersion = existing && existing.status !== 'deleted' ? existing.version : 0;
+      if (options.expectedVersion !== undefined && options.expectedVersion !== liveVersion) {
+        if (liveVersion === 0) return { removed: false };
+        throw new VersionConflictError(id, options.expectedVersion, liveVersion);
+      }
       if (!existing || existing.status === 'deleted') return { removed: false };
       this.retireChunks(id);
       this.sql.exec(
@@ -313,6 +346,22 @@ export class KnowledgeStore {
       });
     }
     return this.syncing;
+  }
+
+  /** Documents whose vectors were accepted but are not yet searchable. */
+  awaitingIndex(): number {
+    return this.sql
+      .exec<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM knowledge_documents WHERE status = 'indexing' AND vectors_submitted_at IS NOT NULL",
+      )
+      .one().n;
+  }
+
+  /** Outbox rows never tried yet: work that should run now, not after a retry delay. */
+  freshVectorWrites(): number {
+    return this.sql
+      .exec<{ n: number }>('SELECT COUNT(*) AS n FROM knowledge_vector_outbox WHERE attempts = 0')
+      .one().n;
   }
 
   pendingVectorWrites(): number {
@@ -399,7 +448,7 @@ export class KnowledgeStore {
   }
 
   private async runSync(): Promise<SyncResult> {
-    if (!this.hasVectors) return { upserted: 0, deleted: 0, pending: 0 };
+    if (!this.hasVectors) return { upserted: 0, deleted: 0, pending: 0, awaitingIndex: 0 };
     const vectors = this.options.vectors!;
     let upserted = 0;
     let deleted = 0;
@@ -440,17 +489,59 @@ export class KnowledgeStore {
       }
     }
 
-    this.storage.transactionSync(() => {
-      this.sql.exec(
-        `UPDATE knowledge_documents SET status = 'ready'
-         WHERE status = 'indexing' AND NOT EXISTS (
-           SELECT 1 FROM knowledge_vector_outbox o
-           JOIN knowledge_chunks c ON c.vector_id = o.vector_id
-           WHERE c.doc_id = knowledge_documents.id AND o.op = 'upsert'
-         )`,
-      );
-    });
-    return { upserted, deleted, pending: this.pendingVectorWrites() };
+    this.sql.exec(
+      `UPDATE knowledge_documents SET vectors_submitted_at = ?
+       WHERE status = 'indexing' AND vectors_submitted_at IS NULL AND NOT EXISTS (
+         SELECT 1 FROM knowledge_vector_outbox o
+         JOIN knowledge_chunks c ON c.vector_id = o.vector_id
+         WHERE c.doc_id = knowledge_documents.id AND o.op = 'upsert'
+       )`,
+      Date.now(),
+    );
+    await this.markApplied();
+    return {
+      upserted,
+      deleted,
+      pending: this.pendingVectorWrites(),
+      awaitingIndex: this.sql
+        .exec<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM knowledge_documents WHERE status = 'indexing' AND vectors_submitted_at IS NOT NULL",
+        )
+        .one().n,
+    };
+  }
+
+  /**
+   * Vectorize applies writes asynchronously: an accepted upsert is not yet
+   * searchable. A document turns `ready` only once the index reports it has
+   * processed everything up to a time after its last vectors were accepted.
+   */
+  private async markApplied(): Promise<void> {
+    const waiting = this.sql
+      .exec<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM knowledge_documents WHERE status = 'indexing' AND vectors_submitted_at IS NOT NULL",
+      )
+      .one().n;
+    if (waiting === 0) return;
+    const index = this.options.vectors!.index as Partial<Pick<VectorizeIndex, 'describe'>>;
+    let processedUpTo = Number.POSITIVE_INFINITY;
+    if (typeof index.describe === 'function') {
+      try {
+        const info = await index.describe();
+        processedUpTo = new Date(
+          (info as unknown as { processedUpToDatetime?: string | number }).processedUpToDatetime ?? NaN,
+        ).getTime();
+      } catch (error) {
+        console.warn('[honi] Could not read the knowledge index state:', (error as Error).message);
+        return;
+      }
+      if (!Number.isFinite(processedUpTo)) return;
+    }
+    this.sql.exec(
+      `UPDATE knowledge_documents SET status = 'ready'
+       WHERE status = 'indexing' AND vectors_submitted_at IS NOT NULL AND vectors_submitted_at <= ?`,
+      processedUpTo === Number.POSITIVE_INFINITY ? Number.MAX_SAFE_INTEGER : processedUpTo,
+    );
   }
 
   /** Clear rows only while they still ask for `op`: a supersede during the await re-queued them as something else. */
@@ -484,14 +575,20 @@ export class KnowledgeStore {
     });
   }
 
-  /** Vector ids are `<doc>:<version>:<seq>` and Vectorize caps ids at 64 bytes; long document ids are hashed. */
+  /** The Vectorize id of one chunk. */
+  async vectorId(docId: string, version: number, seq: number): Promise<string> {
+    return `${await this.docKey(docId)}:${version}:${seq}`;
+  }
+
+  /**
+   * Vector ids are unique across the whole index, not per namespace, so the
+   * document part hashes the tenant's namespace with the document id: two
+   * tenants' "faq" never share an id. Hex keeps it well inside 64 bytes.
+   */
   private async docKey(id: string): Promise<string> {
     const cached = this.docKeys.get(id);
     if (cached) return cached;
-    const key =
-      new TextEncoder().encode(id).length <= VECTOR_ID_MAX_BYTES - 24 && !id.includes(':')
-        ? id
-        : `h${(await sha256Hex(id)).slice(0, 32)}`;
+    const key = (await sha256Hex(`${this.options.vectors?.namespace ?? ''}\u0000${id}`)).slice(0, 40);
     this.docKeys.set(id, key);
     return key;
   }

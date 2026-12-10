@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { chunkText } from '../src/chunk.js';
-import { KnowledgeStore, ftsQuery } from '../src/knowledge.js';
+import { KnowledgeStore, VersionConflictError, ftsQuery } from '../src/knowledge.js';
 import { barrier, failOnCall } from './helpers/fault.js';
 import { sqliteStorage } from './helpers/sqlite-storage.js';
 
@@ -16,7 +16,9 @@ function fakeVectorIndex() {
   const stored = new Map<string, { namespace?: string }>();
   let nextQuery: string[] = [];
   const log: string[] = [];
+  let lag = 0;
   const index = {
+    describe: async () => ({ processedUpToDatetime: new Date(Date.now() - lag).toISOString() }),
     upsert: async (vectors: Array<{ id: string; namespace?: string }>) => {
       log.push(`upsert:${vectors.map((v) => v.id).join(',')}`);
       for (const v of vectors) stored.set(v.id, { namespace: v.namespace });
@@ -40,6 +42,7 @@ function fakeVectorIndex() {
     stored,
     log,
     answer: (ids: string[]) => (nextQuery = ids),
+    setLag: (ms: number) => (lag = ms),
   };
 }
 
@@ -136,7 +139,7 @@ describe('KnowledgeStore with vectors', () => {
     const { store, vec } = vectorStore();
     const doc = await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
     expect(doc.status).toBe('indexing');
-    expect(await store.syncVectors()).toEqual({ upserted: 2, deleted: 0, pending: 0 });
+    expect(await store.syncVectors()).toEqual({ upserted: 2, deleted: 0, pending: 0, awaitingIndex: 0 });
     expect([...vec.stored.values()].every((v) => v.namespace === 'tenant:acme')).toBe(true);
     expect(store.getDocument('faq')?.status).toBe('ready');
   });
@@ -145,7 +148,7 @@ describe('KnowledgeStore with vectors', () => {
     const { store, vec } = vectorStore();
     await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
     await store.syncVectors();
-    vec.answer(['faq:1:1', 'faq:1:0']);
+    vec.answer([await store.vectorId('faq', 1, 1), await store.vectorId('faq', 1, 0)]);
     const hits = await store.search('when do you shut', { limit: 2 });
     expect(hits[0]).toMatchObject({ label: 'Parking', matchedBy: ['vector'] });
 
@@ -159,7 +162,7 @@ describe('KnowledgeStore with vectors', () => {
     const slow = new Promise<void>((r) => (release = r));
     const { store, vec } = vectorStore({ gate: () => slow });
     await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
-    vec.answer(['faq:1:1']);
+    vec.answer([await store.vectorId('faq', 1, 1)]);
     const started = Date.now();
     const hits = await store.search('parking', { vectorTimeoutMs: 20 });
     expect(Date.now() - started).toBeLessThan(200);
@@ -172,7 +175,7 @@ describe('KnowledgeStore with vectors', () => {
     await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
     await store.syncVectors();
     store.deleteDocument('faq');
-    expect(await store.syncVectors()).toEqual({ upserted: 0, deleted: 2, pending: 0 });
+    expect(await store.syncVectors()).toEqual({ upserted: 0, deleted: 2, pending: 0, awaitingIndex: 0 });
     expect(vec.stored.size).toBe(0);
   });
 });
@@ -201,11 +204,11 @@ describe('KnowledgeStore writes: interrupted', () => {
     const upsert = vec.raw.upsert;
     vec.raw.upsert = failOnCall(upsert, 1, new Error('vectorize down'));
     const first = await store.syncVectors();
-    expect(first).toEqual({ upserted: 0, deleted: 0, pending: 2 });
+    expect(first).toEqual({ upserted: 0, deleted: 0, pending: 2, awaitingIndex: 0 });
     expect(store.getDocument('faq')?.status).toBe('indexing');
 
     const second = await store.syncVectors();
-    expect(second).toEqual({ upserted: 2, deleted: 0, pending: 0 });
+    expect(second).toEqual({ upserted: 2, deleted: 0, pending: 0, awaitingIndex: 0 });
     expect(vec.stored.size).toBe(2);
     expect(store.getDocument('faq')?.status).toBe('ready');
   });
@@ -222,7 +225,7 @@ describe('KnowledgeStore writes: interrupted', () => {
     await sync;
 
     while ((await store.syncVectors()).pending > 0);
-    expect([...vec.stored.keys()].sort()).toEqual(['faq:2:0']);
+    expect([...vec.stored.keys()].sort()).toEqual([await store.vectorId('faq', 2, 0)]);
     expect(store.getDocument('faq')).toMatchObject({ version: 2, status: 'ready' });
   });
 });
@@ -242,10 +245,11 @@ describe('KnowledgeStore writes: concurrent', () => {
     const ops = storage.db
       .query('SELECT vector_id, op FROM knowledge_vector_outbox ORDER BY vector_id')
       .all();
-    expect(ops).toEqual([
-      { vector_id: 'faq:1:0', op: 'delete' },
-      { vector_id: 'faq:2:0', op: 'upsert' },
-    ]);
+    const expected = [
+      { vector_id: await store.vectorId('faq', 1, 0), op: 'delete' },
+      { vector_id: await store.vectorId('faq', 2, 0), op: 'upsert' },
+    ].sort((x, y) => x.vector_id.localeCompare(y.vector_id));
+    expect(ops).toEqual(expected);
   });
 
   it('the same text sent twice together is stored once', async () => {
@@ -264,5 +268,58 @@ describe('KnowledgeStore writes: concurrent', () => {
     const [x, y] = await Promise.all([store.syncVectors(), store.syncVectors()]);
     expect(x).toEqual(y);
     expect(vec.log.filter((l) => l.startsWith('upsert'))).toHaveLength(1);
+  });
+});
+
+describe('review fixes: knowledge store', () => {
+  it('gives two tenants\' same-named documents different vector ids in a shared index', async () => {
+    const shared = fakeVectorIndex();
+    const make = (namespace: string) =>
+      new KnowledgeStore(sqliteStorage(), {
+        vectors: { index: shared.index, ai: fakeAi() as unknown as Ai, namespace },
+      });
+    const acme = make('tenant:acme');
+    const globex = make('tenant:globex');
+    await acme.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    await globex.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    await acme.syncVectors();
+    await globex.syncVectors();
+    expect(shared.stored.size).toBe(4);
+    acme.deleteDocument('faq');
+    await acme.syncVectors();
+    expect([...shared.stored.values()].every((v) => v.namespace === 'tenant:globex')).toBe(true);
+    expect(shared.stored.size).toBe(2);
+  });
+
+  it('refuses a late retry of an older PUT once a newer version is stored', async () => {
+    const store = new KnowledgeStore(sqliteStorage());
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: 'Open nine to five.', expectedVersion: 0 });
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: 'Open eight to eight.', expectedVersion: 1 });
+    await expect(
+      store.putDocument({ id: 'faq', name: 'FAQ', text: 'Open nine to five.', expectedVersion: 0 }),
+    ).rejects.toBeInstanceOf(VersionConflictError);
+    expect((await store.search('open'))[0].text).toBe('Open eight to eight.');
+    const retry = await store.putDocument({ id: 'faq', name: 'FAQ', text: 'Open eight to eight.', expectedVersion: 1 });
+    expect(retry.version).toBe(2);
+  });
+
+  it('refuses a replayed DELETE once the document was uploaded again', async () => {
+    const store = new KnowledgeStore(sqliteStorage());
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    expect(store.deleteDocument('faq', { expectedVersion: 1 })).toEqual({ removed: true });
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS, expectedVersion: 0 });
+    expect(() => store.deleteDocument('faq', { expectedVersion: 1 })).toThrow(VersionConflictError);
+    expect(store.listDocuments()).toHaveLength(1);
+  });
+
+  it('stays indexing until Vectorize reports it has applied the writes', async () => {
+    const { store, vec } = vectorStore();
+    vec.setLag(60_000);
+    await store.putDocument({ id: 'faq', name: 'FAQ', text: HOURS });
+    expect(await store.syncVectors()).toEqual({ upserted: 2, deleted: 0, pending: 0, awaitingIndex: 1 });
+    expect(store.getDocument('faq')?.status).toBe('indexing');
+    vec.setLag(-1000);
+    expect((await store.syncVectors()).awaitingIndex).toBe(0);
+    expect(store.getDocument('faq')?.status).toBe('ready');
   });
 });

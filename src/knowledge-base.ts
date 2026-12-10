@@ -6,6 +6,7 @@ import {
   type KnowledgeSearchOptions,
   type KnowledgeStorage,
   type KnowledgeVectors,
+  VersionConflictError,
 } from './knowledge.js';
 import { TENANT_HEADER, decodeHeaderId, encodeHeaderId, vectorNamespace } from './tenancy.js';
 import type { ContextProvider } from './types.js';
@@ -35,10 +36,15 @@ export interface KnowledgeBaseConfig {
 export const DEFAULT_KNOWLEDGE_TENANT = 'default';
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
+const APPLY_POLL_MS = 2_000;
 
 export interface KnowledgeClient {
-  putDocument(tenantId: string, doc: { id: string; name: string; text: string }): Promise<KnowledgeDocument>;
-  deleteDocument(tenantId: string, id: string): Promise<{ removed: boolean }>;
+  /** With `expectedVersion`, fails (409) unless the stored version is still that one; 0 means "not stored yet". */
+  putDocument(
+    tenantId: string,
+    doc: { id: string; name: string; text: string; expectedVersion?: number },
+  ): Promise<KnowledgeDocument>;
+  deleteDocument(tenantId: string, id: string, options?: { expectedVersion?: number }): Promise<{ removed: boolean }>;
   listDocuments(tenantId: string): Promise<KnowledgeDocument[]>;
   search(
     tenantId: string,
@@ -70,7 +76,6 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
   const binding = config.binding ?? 'KNOWLEDGE';
 
   class KnowledgeBaseDO implements DurableObject {
-    /** @internal */ store: KnowledgeStore | undefined;
 
     /** @internal */ ctx: DurableObjectState;
     /** @internal */ env: Record<string, unknown>;
@@ -80,32 +85,17 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
       this.env = env as Record<string, unknown>;
     }
 
+    /** @internal */ storePromise: Promise<KnowledgeStore> | undefined;
+
+    /**
+     * The tenant's store. The object is pinned to the first tenant it ever
+     * serves, checked before anything is built, so a request for another
+     * tenant can never leave a store bound to the wrong namespace.
+     */
     /** @internal */
     async storeFor(tenantId: string): Promise<KnowledgeStore> {
       const storage = this.ctx.storage as unknown as KnowledgeStorage;
-      if (!this.store) {
-        storage.sql.exec('CREATE TABLE IF NOT EXISTS knowledge_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-        let vectors: KnowledgeVectors | undefined;
-        if (config.vectorize) {
-          const index = this.env[config.vectorize.binding ?? 'KNOWLEDGE_VECTORS'] as VectorizeIndex | undefined;
-          const ai = this.env[config.vectorize.aiBinding ?? 'AI'] as Ai | undefined;
-          if (index && ai) {
-            vectors = {
-              index,
-              ai,
-              namespace: await vectorNamespace('knowledge', tenantId),
-              model: config.vectorize.model,
-            };
-          } else {
-            console.warn('[honi] Knowledge base vectorize configured but its bindings are missing; keyword search only.');
-          }
-        }
-        this.store = new KnowledgeStore(storage, {
-          vectors,
-          chunk: config.chunk,
-          maxDocumentChars: config.maxDocumentChars,
-        });
-      }
+      storage.sql.exec('CREATE TABLE IF NOT EXISTS knowledge_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
       const pinned = storage.sql
         .exec<{ value: string }>("SELECT value FROM knowledge_meta WHERE key = 'tenant'")
         .toArray()[0]?.value;
@@ -114,7 +104,36 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
       } else if (pinned !== tenantId) {
         throw new TenantMismatch();
       }
-      return this.store;
+      this.storePromise ??= this.buildStore(tenantId).catch((error) => {
+        this.storePromise = undefined;
+        throw error;
+      });
+      return this.storePromise;
+    }
+
+    /** @internal */
+    async buildStore(tenantId: string): Promise<KnowledgeStore> {
+      const storage = this.ctx.storage as unknown as KnowledgeStorage;
+      let vectors: KnowledgeVectors | undefined;
+      if (config.vectorize) {
+        const index = this.env[config.vectorize.binding ?? 'KNOWLEDGE_VECTORS'] as VectorizeIndex | undefined;
+        const ai = this.env[config.vectorize.aiBinding ?? 'AI'] as Ai | undefined;
+        if (index && ai) {
+          vectors = {
+            index,
+            ai,
+            namespace: await vectorNamespace('knowledge', tenantId),
+            model: config.vectorize.model,
+          };
+        } else {
+          console.warn('[honi] Knowledge base vectorize configured but its bindings are missing; keyword search only.');
+        }
+      }
+      return new KnowledgeStore(storage, {
+        vectors,
+        chunk: config.chunk,
+        maxDocumentChars: config.maxDocumentChars,
+      });
     }
 
     async fetch(request: Request): Promise<Response> {
@@ -127,8 +146,14 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
         if (error instanceof TenantMismatch) return json({ error: 'Wrong tenant for this knowledge base' }, 403);
         throw error;
       }
+      await this.ensureSyncScheduled(store);
       const url = new URL(request.url);
       const docMatch = url.pathname.match(/^\/documents\/(.+)$/);
+      const expected = url.searchParams.get('expectedVersion');
+      const expectedVersion = expected === null ? undefined : Number(expected);
+      if (expectedVersion !== undefined && !Number.isInteger(expectedVersion)) {
+        return json({ error: '`expectedVersion` must be an integer' }, 400);
+      }
       try {
         if (request.method === 'GET' && url.pathname === '/documents') {
           return json({ documents: store.listDocuments() });
@@ -140,12 +165,13 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
             id: decodeURIComponent(docMatch[1]),
             name: body.name ?? decodeURIComponent(docMatch[1]),
             text: body.text,
+            expectedVersion,
           });
           await this.scheduleSync(store, 0);
           return json(doc);
         }
         if (request.method === 'DELETE' && docMatch) {
-          const result = store.deleteDocument(decodeURIComponent(docMatch[1]));
+          const result = store.deleteDocument(decodeURIComponent(docMatch[1]), { expectedVersion });
           await this.scheduleSync(store, 0);
           return json(result);
         }
@@ -159,6 +185,9 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
           return json({ hits });
         }
       } catch (error) {
+        if (error instanceof VersionConflictError) {
+          return json({ error: error.message, currentVersion: error.currentVersion }, 409);
+        }
         if (error instanceof Error && /limit|required/.test(error.message)) return json({ error: error.message }, 400);
         throw error;
       }
@@ -167,19 +196,35 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
 
     async alarm(): Promise<void> {
       const storage = this.ctx.storage as unknown as KnowledgeStorage;
+      storage.sql.exec('CREATE TABLE IF NOT EXISTS knowledge_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
       const tenant = storage.sql
         .exec<{ value: string }>("SELECT value FROM knowledge_meta WHERE key = 'tenant'")
         .toArray()[0]?.value;
       if (tenant === undefined) return;
       const store = await this.storeFor(tenant);
       const result = await store.syncVectors();
-      if (result.pending > 0) await this.scheduleSync(store, config.syncRetryMs ?? 30_000);
+      if (store.freshVectorWrites() > 0) await this.scheduleSync(store, 0);
+      else if (result.pending > 0) await this.scheduleSync(store, config.syncRetryMs ?? 30_000);
+      else if (result.awaitingIndex > 0) await this.scheduleSync(store, APPLY_POLL_MS);
     }
 
     /** @internal */
     async scheduleSync(store: KnowledgeStore, delayMs: number): Promise<void> {
-      if (!store.hasVectors || store.pendingVectorWrites() === 0) return;
-      await this.ctx.storage.setAlarm(Date.now() + delayMs);
+      if (!store.hasVectors) return;
+      const at = Date.now() + delayMs;
+      const current = await this.ctx.storage.getAlarm();
+      if (current !== null && current <= at) return;
+      await this.ctx.storage.setAlarm(at);
+    }
+
+    /**
+     * Writes commit before their alarm is set, so a failure in between can
+     * leave work with no wakeup. Any request re-arms it.
+     */
+    /** @internal */
+    async ensureSyncScheduled(store: KnowledgeStore): Promise<void> {
+      if (!store.hasVectors || (await this.ctx.storage.getAlarm()) !== null) return;
+      if (store.pendingVectorWrites() > 0 || store.awaitingIndex() > 0) await this.ctx.storage.setAlarm(Date.now());
     }
   }
 
@@ -210,12 +255,14 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
 
   const client = (env: Record<string, unknown>): KnowledgeClient => ({
     putDocument: (tenantId, doc) =>
-      call(env, tenantId, `/documents/${encodeURIComponent(doc.id)}`, {
+      call(env, tenantId, `/documents/${encodeURIComponent(doc.id)}${versionQuery(doc.expectedVersion)}`, {
         method: 'PUT',
         body: { name: doc.name, text: doc.text },
       }),
-    deleteDocument: (tenantId, id) =>
-      call(env, tenantId, `/documents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    deleteDocument: (tenantId, id, options = {}) =>
+      call(env, tenantId, `/documents/${encodeURIComponent(id)}${versionQuery(options.expectedVersion)}`, {
+        method: 'DELETE',
+      }),
     listDocuments: async (tenantId) =>
       (await call<{ documents: KnowledgeDocument[] }>(env, tenantId, '/documents', { method: 'GET' })).documents,
     search: async (tenantId, query, options = {}) =>
@@ -247,6 +294,8 @@ export function createKnowledgeBase(config: KnowledgeBaseConfig = {}) {
 }
 
 class TenantMismatch extends Error {}
+
+const versionQuery = (v?: number) => (v === undefined ? '' : `?expectedVersion=${v}`);
 
 export function formatKnowledgeHits(hits: KnowledgeHit[]): string {
   return hits
