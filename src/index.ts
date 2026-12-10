@@ -16,6 +16,22 @@ export type {
   GraphMemoryOptions,
 } from './graph.js';
 export { RecursiveMemory } from './recursive.js';
+export { KnowledgeStore, ftsQuery } from './knowledge.js';
+export type {
+  KnowledgeStorage,
+  KnowledgeVectors,
+  KnowledgeStoreOptions,
+  KnowledgeDocument,
+  KnowledgeHit,
+  KnowledgeSearchOptions,
+  DocumentStatus,
+  SyncResult,
+} from './knowledge.js';
+export { createKnowledgeBase, formatKnowledgeHits, DEFAULT_KNOWLEDGE_TENANT } from './knowledge-base.js';
+export type { KnowledgeBaseConfig, KnowledgeClient, KnowledgeProviderOptions } from './knowledge-base.js';
+export { chunkText } from './chunk.js';
+export type { ChunkOptions, TextChunk } from './chunk.js';
+export { gatherContext, formatContextBlock } from './context.js';
 export type { RlmResult } from './recursive.js';
 export { z } from 'zod';
 export type {

@@ -1,0 +1,510 @@
+import { chunkText, type ChunkOptions } from './chunk.js';
+
+/** The two parts of a SQLite-backed Durable Object's storage this store uses. */
+export interface KnowledgeStorage {
+  sql: Pick<SqlStorage, 'exec'>;
+  transactionSync<T>(fn: () => T): T;
+}
+
+export interface KnowledgeVectors {
+  index: VectorizeIndex;
+  ai: Ai;
+  /** One namespace per tenant: every vector is written to and searched in it. */
+  namespace: string;
+  /** Workers AI embedding model; its dimensions must match the index. Defaults to `@cf/baai/bge-m3`. */
+  model?: string;
+}
+
+export interface KnowledgeStoreOptions {
+  /** Without vectors the store searches by keyword only. */
+  vectors?: KnowledgeVectors;
+  chunk?: ChunkOptions;
+  /** Largest document accepted, in characters. Defaults to 1,000,000. */
+  maxDocumentChars?: number;
+}
+
+export type DocumentStatus = 'indexing' | 'ready' | 'deleted';
+
+export interface KnowledgeDocument {
+  id: string;
+  name: string;
+  version: number;
+  status: DocumentStatus;
+  chars: number;
+  chunks: number;
+  updatedAt: number;
+}
+
+export interface KnowledgeHit {
+  docId: string;
+  docName: string;
+  version: number;
+  seq: number;
+  label: string;
+  text: string;
+  /** Reciprocal-rank score across the keyword and vector lists. */
+  score: number;
+  matchedBy: Array<'keyword' | 'vector'>;
+}
+
+export interface KnowledgeSearchOptions {
+  /** Hits returned. Defaults to 3. */
+  limit?: number;
+  /**
+   * How long the vector half may take. Past it the keyword hits are
+   * returned alone. Unset means wait for both.
+   */
+  vectorTimeoutMs?: number;
+}
+
+export interface SyncResult {
+  upserted: number;
+  deleted: number;
+  /** Outbox rows still waiting, including any that failed this time. */
+  pending: number;
+}
+
+export const DEFAULT_KNOWLEDGE_EMBEDDING_MODEL = '@cf/baai/bge-m3';
+const RRF_K = 60;
+const CANDIDATES = 10;
+const EMBED_BATCH = 50;
+const VECTOR_ID_MAX_BYTES = 64;
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS knowledge_documents (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    chars INTEGER NOT NULL,
+    chunk_count INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS knowledge_chunks (
+    id INTEGER PRIMARY KEY,
+    doc_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    text TEXT NOT NULL,
+    vector_id TEXT NOT NULL UNIQUE,
+    UNIQUE (doc_id, version, seq)
+  )`,
+  `CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
+    text, label, content='knowledge_chunks', content_rowid='id'
+  )`,
+  `CREATE TRIGGER IF NOT EXISTS knowledge_chunks_ai AFTER INSERT ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(rowid, text, label) VALUES (new.id, new.text, new.label);
+  END`,
+  `CREATE TRIGGER IF NOT EXISTS knowledge_chunks_ad AFTER DELETE ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, text, label) VALUES ('delete', old.id, old.text, old.label);
+  END`,
+  `CREATE TABLE IF NOT EXISTS knowledge_vector_outbox (
+    vector_id TEXT PRIMARY KEY,
+    op TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+  )`,
+];
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Quote each word so user text can never be read as FTS5 query syntax. */
+export function ftsQuery(text: string): string {
+  const words = [...new Set((text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((w) => w.length > 1))];
+  return words.map((w) => `"${w}"`).join(' OR ');
+}
+
+type DocRow = {
+  id: string;
+  name: string;
+  version: number;
+  content_hash: string;
+  status: DocumentStatus;
+  chars: number;
+  chunk_count: number;
+  updated_at: number;
+};
+
+type ChunkRow = {
+  doc_id: string;
+  doc_name: string;
+  version: number;
+  seq: number;
+  label: string;
+  text: string;
+  vector_id: string;
+};
+
+/**
+ * A tenant's documents, in the SQLite storage of the Durable Object that
+ * holds that tenant. SQLite is the source of truth: chunks, versions and
+ * full-text search live here, and Vectorize holds only vectors keyed by
+ * chunk id, so the vector index can always be rebuilt from this store.
+ *
+ * Writes to Vectorize go through an outbox in the same transaction as the
+ * chunks they describe; `syncVectors` drains it and is safe to repeat.
+ */
+export class KnowledgeStore {
+  private readonly sql: Pick<SqlStorage, 'exec'>;
+  private syncing: Promise<SyncResult> | undefined;
+  private readonly docKeys = new Map<string, string>();
+
+  constructor(
+    private readonly storage: KnowledgeStorage,
+    private readonly options: KnowledgeStoreOptions = {},
+  ) {
+    this.sql = storage.sql;
+    for (const statement of SCHEMA) this.sql.exec(statement);
+  }
+
+  get hasVectors(): boolean {
+    return this.options.vectors !== undefined;
+  }
+
+  /**
+   * Store a new version of a document and make it searchable by keyword at
+   * once. The previous version's chunks go in the same transaction, so a
+   * search sees either the old text or the new, never both or neither.
+   * Re-sending unchanged text is a no-op.
+   */
+  async putDocument(input: { id: string; name: string; text: string }): Promise<KnowledgeDocument> {
+    const max = this.options.maxDocumentChars ?? 1_000_000;
+    if (!input.id) throw new Error('Document id is required');
+    if (input.text.length > max) throw new Error(`Document is ${input.text.length} characters; the limit is ${max}`);
+    const hash = await sha256Hex(`${input.name}\u0000${input.text}`);
+    const docKey = await this.docKey(input.id);
+    const chunks = chunkText(input.text, this.options.chunk);
+    const now = Date.now();
+
+    return this.storage.transactionSync(() => {
+      const existing = this.sql
+        .exec<DocRow>('SELECT * FROM knowledge_documents WHERE id = ?', input.id)
+        .toArray()[0];
+      if (existing && existing.status !== 'deleted' && existing.content_hash === hash) return toDocument(existing);
+
+      const version = (existing?.version ?? 0) + 1;
+      if (existing) this.retireChunks(input.id);
+      for (const chunk of chunks) {
+        const vectorId = `${docKey}:${version}:${chunk.seq}`;
+        this.sql.exec(
+          'INSERT INTO knowledge_chunks (doc_id, version, seq, label, text, vector_id) VALUES (?, ?, ?, ?, ?, ?)',
+          input.id,
+          version,
+          chunk.seq,
+          chunk.label,
+          chunk.text,
+          vectorId,
+        );
+        if (this.hasVectors) {
+          this.sql.exec(
+            `INSERT INTO knowledge_vector_outbox (vector_id, op) VALUES (?, 'upsert')
+             ON CONFLICT (vector_id) DO UPDATE SET op = 'upsert', attempts = 0, last_error = NULL`,
+            vectorId,
+          );
+        }
+      }
+      const status: DocumentStatus = this.hasVectors && chunks.length > 0 ? 'indexing' : 'ready';
+      this.sql.exec(
+        `INSERT INTO knowledge_documents (id, name, version, content_hash, status, chars, chunk_count, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET name = excluded.name, version = excluded.version,
+           content_hash = excluded.content_hash, status = excluded.status, chars = excluded.chars,
+           chunk_count = excluded.chunk_count, updated_at = excluded.updated_at`,
+        input.id,
+        input.name,
+        version,
+        hash,
+        status,
+        input.text.length,
+        chunks.length,
+        now,
+      );
+      return toDocument(
+        this.sql.exec<DocRow>('SELECT * FROM knowledge_documents WHERE id = ?', input.id).one(),
+      );
+    });
+  }
+
+  /**
+   * Remove a document from every search at once. Its vectors are deleted by
+   * the next `syncVectors`. The row stays as a tombstone so a later upload
+   * under the same id never reuses a version number, or a vector id.
+   */
+  deleteDocument(id: string): { removed: boolean } {
+    return this.storage.transactionSync(() => {
+      const existing = this.sql
+        .exec<DocRow>('SELECT * FROM knowledge_documents WHERE id = ?', id)
+        .toArray()[0];
+      if (!existing || existing.status === 'deleted') return { removed: false };
+      this.retireChunks(id);
+      this.sql.exec(
+        `UPDATE knowledge_documents SET status = 'deleted', content_hash = '', chars = 0, chunk_count = 0, updated_at = ?
+         WHERE id = ?`,
+        Date.now(),
+        id,
+      );
+      return { removed: true };
+    });
+  }
+
+  listDocuments(): KnowledgeDocument[] {
+    return this.sql
+      .exec<DocRow>("SELECT * FROM knowledge_documents WHERE status != 'deleted' ORDER BY updated_at")
+      .toArray()
+      .map(toDocument);
+  }
+
+  getDocument(id: string): KnowledgeDocument | undefined {
+    const row = this.sql.exec<DocRow>('SELECT * FROM knowledge_documents WHERE id = ?', id).toArray()[0];
+    return row && row.status !== 'deleted' ? toDocument(row) : undefined;
+  }
+
+  /**
+   * Hybrid search: FTS5 keyword ranks and Vectorize similarity ranks merged
+   * by reciprocal rank. The keyword half is local and fast; the vector half
+   * is dropped for this call if it misses `vectorTimeoutMs`.
+   */
+  async search(query: string, options: KnowledgeSearchOptions = {}): Promise<KnowledgeHit[]> {
+    const limit = options.limit ?? 3;
+    const keyword = this.keywordSearch(query);
+    const vector = this.hasVectors ? await this.vectorSearch(query, options.vectorTimeoutMs) : [];
+
+    const merged = new Map<string, KnowledgeHit>();
+    const add = (rows: ChunkRow[], source: 'keyword' | 'vector') => {
+      rows.forEach((row, rank) => {
+        const score = 1 / (RRF_K + rank + 1);
+        const hit = merged.get(row.vector_id);
+        if (hit) {
+          hit.score += score;
+          hit.matchedBy.push(source);
+        } else {
+          merged.set(row.vector_id, {
+            docId: row.doc_id,
+            docName: row.doc_name,
+            version: row.version,
+            seq: row.seq,
+            label: row.label,
+            text: row.text,
+            score,
+            matchedBy: [source],
+          });
+        }
+      });
+    };
+    add(keyword, 'keyword');
+    add(vector, 'vector');
+    return [...merged.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+  }
+
+  /**
+   * Apply pending Vectorize writes. Safe to call repeatedly and
+   * concurrently: overlapping calls share one run, upserts are idempotent,
+   * and a row is cleared only if nothing re-queued it while the run was out.
+   */
+  syncVectors(): Promise<SyncResult> {
+    if (!this.syncing) {
+      this.syncing = this.runSync().finally(() => {
+        this.syncing = undefined;
+      });
+    }
+    return this.syncing;
+  }
+
+  pendingVectorWrites(): number {
+    return this.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM knowledge_vector_outbox').one().n;
+  }
+
+  private retireChunks(docId: string): void {
+    if (this.hasVectors) {
+      this.sql.exec(
+        `INSERT INTO knowledge_vector_outbox (vector_id, op)
+         SELECT vector_id, 'delete' FROM knowledge_chunks WHERE doc_id = ?
+         ON CONFLICT (vector_id) DO UPDATE SET op = 'delete', attempts = 0, last_error = NULL`,
+        docId,
+      );
+    }
+    this.sql.exec('DELETE FROM knowledge_chunks WHERE doc_id = ?', docId);
+  }
+
+  private keywordSearch(query: string): ChunkRow[] {
+    const match = ftsQuery(query);
+    if (!match) return [];
+    return this.sql
+      .exec<ChunkRow>(
+        `SELECT c.doc_id, d.name AS doc_name, c.version, c.seq, c.label, c.text, c.vector_id
+         FROM knowledge_chunks_fts f
+         JOIN knowledge_chunks c ON c.id = f.rowid
+         JOIN knowledge_documents d ON d.id = c.doc_id AND d.version = c.version AND d.status != 'deleted'
+         WHERE knowledge_chunks_fts MATCH ?
+         ORDER BY bm25(knowledge_chunks_fts)
+         LIMIT ?`,
+        match,
+        CANDIDATES,
+      )
+      .toArray();
+  }
+
+  private async vectorSearch(query: string, timeoutMs?: number): Promise<ChunkRow[]> {
+    const vectors = this.options.vectors!;
+    const work = (async () => {
+      const [values] = await this.embed([query]);
+      const result = await vectors.index.query(values, { topK: CANDIDATES, namespace: vectors.namespace });
+      return result.matches.map((m) => m.id);
+    })();
+    let ids: string[];
+    try {
+      if (timeoutMs === undefined) {
+        ids = await work;
+      } else {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const late = new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs);
+        });
+        const first = await Promise.race([work, late]);
+        clearTimeout(timer);
+        if (first === null) {
+          work.catch(() => undefined);
+          return [];
+        }
+        ids = first;
+      }
+    } catch (error) {
+      console.warn('[honi] Knowledge vector search failed; using keyword hits only:', (error as Error).message);
+      return [];
+    }
+    if (ids.length === 0) return [];
+    const rows = this.sql
+      .exec<ChunkRow>(
+        `SELECT c.doc_id, d.name AS doc_name, c.version, c.seq, c.label, c.text, c.vector_id
+         FROM knowledge_chunks c
+         JOIN knowledge_documents d ON d.id = c.doc_id AND d.version = c.version AND d.status != 'deleted'
+         WHERE c.vector_id IN (${ids.map(() => '?').join(', ')})`,
+        ...ids,
+      )
+      .toArray();
+    const byId = new Map(rows.map((r) => [r.vector_id, r]));
+    return ids.map((id) => byId.get(id)).filter((r): r is ChunkRow => r !== undefined);
+  }
+
+  private async embed(texts: string[]): Promise<number[][]> {
+    const vectors = this.options.vectors!;
+    const run = vectors.ai.run as (model: string, inputs: unknown) => Promise<unknown>;
+    const result = await run(vectors.model ?? DEFAULT_KNOWLEDGE_EMBEDDING_MODEL, { text: texts });
+    return (result as { data: number[][] }).data;
+  }
+
+  private async runSync(): Promise<SyncResult> {
+    if (!this.hasVectors) return { upserted: 0, deleted: 0, pending: 0 };
+    const vectors = this.options.vectors!;
+    let upserted = 0;
+    let deleted = 0;
+
+    const deletes = this.sql
+      .exec<{ vector_id: string }>("SELECT vector_id FROM knowledge_vector_outbox WHERE op = 'delete' LIMIT 1000")
+      .toArray()
+      .map((r) => r.vector_id);
+    if (deletes.length > 0) {
+      try {
+        await vectors.index.deleteByIds(deletes);
+        this.clearOutbox(deletes, 'delete');
+        deleted = deletes.length;
+      } catch (error) {
+        this.recordFailure(deletes, error);
+      }
+    }
+
+    const upserts = this.sql
+      .exec<{ vector_id: string; text: string }>(
+        `SELECT o.vector_id, c.text FROM knowledge_vector_outbox o
+         JOIN knowledge_chunks c ON c.vector_id = o.vector_id
+         WHERE o.op = 'upsert' LIMIT 1000`,
+      )
+      .toArray();
+    for (let i = 0; i < upserts.length; i += EMBED_BATCH) {
+      const batch = upserts.slice(i, i + EMBED_BATCH);
+      const ids = batch.map((r) => r.vector_id);
+      try {
+        const values = await this.embed(batch.map((r) => r.text));
+        await vectors.index.upsert(
+          batch.map((r, j) => ({ id: r.vector_id, values: values[j], namespace: vectors.namespace })),
+        );
+        this.clearOutbox(ids, 'upsert');
+        upserted += batch.length;
+      } catch (error) {
+        this.recordFailure(ids, error);
+      }
+    }
+
+    this.storage.transactionSync(() => {
+      this.sql.exec(
+        `UPDATE knowledge_documents SET status = 'ready'
+         WHERE status = 'indexing' AND NOT EXISTS (
+           SELECT 1 FROM knowledge_vector_outbox o
+           JOIN knowledge_chunks c ON c.vector_id = o.vector_id
+           WHERE c.doc_id = knowledge_documents.id AND o.op = 'upsert'
+         )`,
+      );
+    });
+    return { upserted, deleted, pending: this.pendingVectorWrites() };
+  }
+
+  /** Clear rows only while they still ask for `op`: a supersede during the await re-queued them as something else. */
+  private clearOutbox(ids: string[], op: 'upsert' | 'delete'): void {
+    this.storage.transactionSync(() => {
+      for (const id of ids) {
+        this.sql.exec('DELETE FROM knowledge_vector_outbox WHERE vector_id = ? AND op = ?', id, op);
+      }
+      if (op === 'upsert') {
+        this.sql.exec(
+          `INSERT INTO knowledge_vector_outbox (vector_id, op)
+           SELECT value, 'delete' FROM json_each(?)
+           WHERE value NOT IN (SELECT vector_id FROM knowledge_chunks)
+           ON CONFLICT (vector_id) DO NOTHING`,
+          JSON.stringify(ids),
+        );
+      }
+    });
+  }
+
+  private recordFailure(ids: string[], error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    this.storage.transactionSync(() => {
+      for (const id of ids) {
+        this.sql.exec(
+          'UPDATE knowledge_vector_outbox SET attempts = attempts + 1, last_error = ? WHERE vector_id = ?',
+          message.slice(0, 500),
+          id,
+        );
+      }
+    });
+  }
+
+  /** Vector ids are `<doc>:<version>:<seq>` and Vectorize caps ids at 64 bytes; long document ids are hashed. */
+  private async docKey(id: string): Promise<string> {
+    const cached = this.docKeys.get(id);
+    if (cached) return cached;
+    const key =
+      new TextEncoder().encode(id).length <= VECTOR_ID_MAX_BYTES - 24 && !id.includes(':')
+        ? id
+        : `h${(await sha256Hex(id)).slice(0, 32)}`;
+    this.docKeys.set(id, key);
+    return key;
+  }
+}
+
+function toDocument(row: DocRow): KnowledgeDocument {
+  return {
+    id: row.id,
+    name: row.name,
+    version: row.version,
+    status: row.status,
+    chars: row.chars,
+    chunks: row.chunk_count,
+    updatedAt: row.updated_at,
+  };
+}
