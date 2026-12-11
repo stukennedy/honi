@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.0 — 2026-12-11
 
 Multi-tenant retrieval: tenant scoping across every memory tier, a
 context-provider hook, and a per-tenant knowledge base.
