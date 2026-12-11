@@ -6,7 +6,7 @@
  */
 
 import { zodToJsonSchema } from 'zod-to-json-schema';
-import type { ToolDefinition } from './types';
+import type { ToolContext, ToolDefinition } from './types';
 
 // MCP JSON-RPC 2.0 types
 export interface McpRequest {
@@ -82,7 +82,7 @@ export function toolsToMcp(tools: ToolDefinition[]): McpToolInfo[] {
 /**
  * Create an MCP server handler for a set of tools
  */
-export function createMcpServer(tools: ToolDefinition[]) {
+export function createMcpServer(tools: ToolDefinition[], context?: ToolContext) {
   const toolMap = new Map(tools.map((t) => [t.name, t]));
 
   async function handleRequest(request: McpRequest): Promise<McpResponse> {
@@ -133,7 +133,7 @@ export function createMcpServer(tools: ToolDefinition[]) {
           }
 
           try {
-            const result = await tool.handler(args || {});
+            const result = await tool.handler(args || {}, context);
             const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
             
             return {

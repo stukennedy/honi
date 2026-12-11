@@ -14,6 +14,17 @@ import { resolveModel } from './providers.js';
 import { ThreadMemory } from './memory.js';
 import { EpisodicMemory } from './episodic.js';
 import { SemanticMemory } from './semantic.js';
+import { TURN_CONTEXT_NOTE, defuseContextMarkers, defuseUserMessage, gatherContext } from './context.js';
+import {
+  TENANT_HEADER,
+  THREAD_HEADER,
+  agentObjectName,
+  decodeHeaderId,
+  forwardToAgent,
+  isReservedThreadId,
+  scopedThreadKey,
+  vectorNamespace,
+} from './tenancy.js';
 import { GraphMemory } from './graph.js';
 import { RecursiveMemory } from './recursive.js';
 import { measurePhase, ObservabilityCollector } from './observability.js';
@@ -57,11 +68,22 @@ export function buildPrompt(input: {
   systemPrompt: string;
   history: ModelMessage[];
   message: string;
+  /** Per-turn context, sent ahead of the message in the same user turn and never persisted. */
+  turnContext?: string;
   cache: AgentConfig['cache'];
 }): { messages: ModelMessage[]; system: string | SystemModelMessage | undefined } {
   const cache = resolveCache(input.cache);
 
-  const turn: ModelMessage[] = [...input.history, { role: 'user' as const, content: input.message }];
+  const userMessage: ModelMessage = input.turnContext
+    ? {
+        role: 'user' as const,
+        content: [
+          { type: 'text' as const, text: input.turnContext },
+          { type: 'text' as const, text: input.message },
+        ],
+      }
+    : { role: 'user' as const, content: input.message };
+  const turn: ModelMessage[] = [...input.history, userMessage];
 
   // Breakpoint 2 — the conversation prefix up to, but NOT including, this
   // turn's user message. Marking the last message of `history` is what makes
@@ -184,6 +206,10 @@ function toClonableError(error: unknown): unknown {
 
 export function createAgent(config: AgentConfig) {
   const binding = config.binding ?? 'AGENT';
+  if (config.memory?.semantic?.scope === 'unscoped' && config.resolveTenant) {
+    throw new Error('[honi] semantic.scope "unscoped" cannot be combined with resolveTenant: it would share memory across tenants.');
+  }
+  const legacyUnscopedSemantic = config.memory?.semantic?.scope === 'unscoped';
   const maxSteps = config.maxSteps ?? 10;
 
   class AgentDO implements DurableObject {
@@ -194,6 +220,7 @@ export function createAgent(config: AgentConfig) {
     /** Graph memory — also accessible from tool handlers via ToolContext. */
     graph: GraphMemory | null = null;
     /** @internal */ recursive: RecursiveMemory | null = null;
+    /** @internal */ graphOptions: Omit<ConstructorParameters<typeof GraphMemory>[0], 'graphId'> | null = null;
     /** @internal */ env: Record<string, unknown>;
     /** @internal */ collector: ObservabilityCollector | undefined;
 
@@ -225,7 +252,10 @@ export function createAgent(config: AgentConfig) {
         const vec = this.env[vecBinding] as VectorizeIndex | undefined;
         const ai = this.env[aiBinding] as Ai | undefined;
         if (vec && ai) {
-          this.semantic = new SemanticMemory(vec, ai);
+          this.semantic = new SemanticMemory(vec, ai, {
+            model: config.memory.semantic.model,
+            minScore: config.memory.semantic.minScore,
+          });
         } else {
           console.warn(
             `[honi] Semantic memory enabled but bindings "${vecBinding}" and/or "${aiBinding}" not found. Falling back to DO-only memory.`,
@@ -245,11 +275,8 @@ export function createAgent(config: AgentConfig) {
           const fetcher = this.env[graphCfg.binding] as
             { fetch: (req: Request) => Promise<Response> } | undefined;
           if (fetcher) {
-            this.graph = new GraphMemory({
-              graphId: graphCfg.graphId,
-              fetcher,
-              apiKey,
-            });
+            this.graphOptions = { fetcher, apiKey };
+            this.graph = new GraphMemory({ graphId: graphCfg.graphId, ...this.graphOptions });
           } else {
             console.warn(
               `[honi] Graph memory enabled but service binding "${graphCfg.binding}" not found.`,
@@ -259,11 +286,8 @@ export function createAgent(config: AgentConfig) {
           // HTTP transport
           const url = this.env[graphCfg.urlEnvVar] as string | undefined;
           if (url) {
-            this.graph = new GraphMemory({
-              graphId: graphCfg.graphId,
-              url,
-              apiKey,
-            });
+            this.graphOptions = { url, apiKey };
+            this.graph = new GraphMemory({ graphId: graphCfg.graphId, ...this.graphOptions });
           } else {
             console.warn(
               `[honi] Graph memory enabled but env var "${graphCfg.urlEnvVar}" not found.`,
@@ -285,9 +309,31 @@ export function createAgent(config: AgentConfig) {
 
     async fetch(request: Request): Promise<Response> {
       const threadId =
+        decodeHeaderId(request.headers.get(THREAD_HEADER)) ??
         request.headers.get('x-thread-id') ??
         new URL(request.url).searchParams.get('threadId') ??
         'default';
+      const tenantId = decodeHeaderId(request.headers.get(TENANT_HEADER));
+      if (tenantId === undefined && isReservedThreadId(threadId)) {
+        return new Response(JSON.stringify({ error: 'Reserved thread id' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      const threadKey = scopedThreadKey(threadId, tenantId);
+      const graph =
+        tenantId === undefined || !this.graph || !this.graphOptions || config.memory?.graph?.tenantGraphs === 'shared'
+          ? this.graph
+          : new GraphMemory({
+              graphId: `${config.memory!.graph!.graphId}:tenant:${encodeURIComponent(tenantId)}`,
+              ...this.graphOptions,
+            });
+      if (config.resolveTenant && tenantId === undefined) {
+        return new Response(JSON.stringify({ error: 'Tenant not resolved' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
 
       if (request.method === 'GET') {
         const messages = await this.memory.load();
@@ -299,7 +345,7 @@ export function createAgent(config: AgentConfig) {
       if (request.method === 'DELETE') {
         await this.memory.clear();
         if (this.episodic) {
-          await this.episodic.clear(config.name, threadId);
+          await this.episodic.clear(config.name, threadKey);
         }
         // Recursive memory uses DO storage — cleared automatically with memory.clear()
         return new Response(JSON.stringify({ ok: true }), {
@@ -310,7 +356,13 @@ export function createAgent(config: AgentConfig) {
       // POST /mcp — MCP server endpoint
       const url = new URL(request.url);
       if (request.method === 'POST' && url.pathname.endsWith('/mcp')) {
-        const mcpServer = createMcpServer(config.tools ?? []);
+        const mcpServer = createMcpServer(config.tools ?? [], {
+          graph: graph ?? undefined,
+          recursive: this.recursive ?? undefined,
+          env: this.env,
+          tenantId,
+          threadId,
+        });
         return mcpServer.handleHttp(request);
       }
 
@@ -374,10 +426,16 @@ export function createAgent(config: AgentConfig) {
 
         // Build tool context (graph + recursive + env available to all tool handlers)
         const toolCtx: ToolContext = {
-          graph: this.graph ?? undefined,
+          graph: graph ?? undefined,
           recursive: this.recursive ?? undefined,
           env: this.env,
+          tenantId,
+          threadId,
         };
+        const semanticNamespace =
+          !this.semantic || (legacyUnscopedSemantic && tenantId === undefined)
+            ? undefined
+            : await vectorNamespace(config.name, tenantId);
         const toolRuntime = config.tools?.length
           ? await measurePhase(
               collector,
@@ -404,6 +462,11 @@ export function createAgent(config: AgentConfig) {
           : undefined;
         const tools = toolRuntime?.tools;
 
+        const contextStartedAt = Date.now();
+        const contextPromise = config.context?.length
+          ? gatherContext(config.context, { message: body.message, threadId, tenantId, env: this.env })
+          : undefined;
+
         // Load history: prefer episodic (D1) if available, else DO storage
         const episodicLimit = config.memory?.episodic?.limit ?? 50;
         let history: ModelMessage[] = [];
@@ -420,7 +483,7 @@ export function createAgent(config: AgentConfig) {
                 limit: episodicLimit,
               },
             },
-            () => this.episodic!.load(config.name, threadId, episodicLimit),
+            () => this.episodic!.load(config.name, threadKey, episodicLimit),
           );
         } else if (config.memory?.enabled) {
           history = await measurePhase(
@@ -450,7 +513,7 @@ export function createAgent(config: AgentConfig) {
               threadId,
               metadata: { phase: 'memory.semantic.search', topK },
             },
-            () => this.semantic!.search(body.message, topK),
+            () => this.semantic!.search(body.message, topK, undefined, semanticNamespace),
           );
           if (results.length > 0) {
             const contextLines = results.map(
@@ -518,7 +581,7 @@ export function createAgent(config: AgentConfig) {
 
         // Graph context: expand semantic hits + any entity IDs in the user message metadata
         // Graph context is prepended before semantic context so it appears earliest in the prompt
-        if (this.graph) {
+        if (graph) {
           const graphCfg = config.memory?.graph;
           const maxEntities = graphCfg?.maxContextEntities ?? 5;
           const contextDepth = graphCfg?.contextDepth ?? 1;
@@ -538,12 +601,45 @@ export function createAgent(config: AgentConfig) {
                   contextDepth,
                 },
               },
-              () => this.graph!.toContext(entityIds, contextDepth),
+              () => graph.toContext(entityIds, contextDepth),
             );
             if (graphContext) {
               systemPrompt = graphContext + '\n\n' + systemPrompt;
             }
           }
+        }
+
+        const hasTurnContext = config.context?.some((p) => (p.placement ?? 'turn') === 'turn') ?? false;
+        let turnContext = '';
+        if (contextPromise) {
+          const gathered = await contextPromise;
+          for (const o of gathered.outcomes) {
+            if (o.outcome === 'error' || o.outcome === 'timeout') {
+              console.warn(
+                `[honi] Context provider "${o.name}" ${o.outcome === 'timeout' ? 'timed out' : 'failed'}; turn continues without it.`,
+                o.error instanceof Error ? o.error.message : '',
+              );
+            }
+            collector?.emit({
+              type: 'agent.phase',
+              agentName: config.name,
+              threadId,
+              timestamp: contextStartedAt,
+              durationMs: o.durationMs,
+              metadata: {
+                phase: 'context.provide',
+                provider: o.name,
+                placement: o.placement,
+                outcome: o.outcome,
+                ...(o.text ? { chars: o.text.length } : {}),
+              },
+            });
+          }
+          if (hasTurnContext) {
+            systemPrompt = systemPrompt ? `${systemPrompt}\n\n${TURN_CONTEXT_NOTE}` : TURN_CONTEXT_NOTE;
+          }
+          if (gathered.system) systemPrompt = systemPrompt ? `${systemPrompt}\n\n${gathered.system}` : gathered.system;
+          turnContext = gathered.turn;
         }
 
         const { messages, system } = await measurePhase(
@@ -560,8 +656,9 @@ export function createAgent(config: AgentConfig) {
           () =>
             buildPrompt({
               systemPrompt,
-              history,
-              message: body.message,
+              history: hasTurnContext ? history.map(defuseUserMessage) : history,
+              message: hasTurnContext ? defuseContextMarkers(body.message) : body.message,
+              turnContext,
               cache: config.cache,
             }),
         );
@@ -702,7 +799,7 @@ export function createAgent(config: AgentConfig) {
                           messageCount: newMessages.length,
                         },
                       },
-                      () => this.episodic!.append(config.name, threadId, newMessages),
+                      () => this.episodic!.append(config.name, threadKey, newMessages),
                     );
                   }
 
@@ -721,22 +818,24 @@ export function createAgent(config: AgentConfig) {
                       },
                       async () => {
                         // Index the user message
-                        await this.semantic!.upsert(crypto.randomUUID(), body.message, {
-                          agent: config.name,
-                          thread: threadId,
-                          role: 'user',
-                        });
+                        await this.semantic!.upsert(
+                          crypto.randomUUID(),
+                          body.message,
+                          { agent: config.name, thread: threadId, role: 'user' },
+                          semanticNamespace,
+                        );
                         // Index assistant responses. v5+ response messages
                         // carry content as a parts ARRAY, never a bare
                         // string — string-matching indexes nothing.
                         for (const msg of responseMessages) {
                           const text = assistantMessageText(msg);
                           if (text) {
-                            await this.semantic!.upsert(crypto.randomUUID(), text, {
-                              agent: config.name,
-                              thread: threadId,
-                              role: 'assistant',
-                            });
+                            await this.semantic!.upsert(
+                              crypto.randomUUID(),
+                              text,
+                              { agent: config.name, thread: threadId, role: 'assistant' },
+                              semanticNamespace,
+                            );
                           }
                         }
                       },
@@ -857,40 +956,60 @@ export function createAgent(config: AgentConfig) {
   // Hono app for HTTP routing
   const app = new Hono();
 
-  app.post('/chat', async (c) => {
-    const env = c.env as Record<string, DurableObjectNamespace>;
-    const ns = env[binding];
+  /**
+   * The agent DO for a thread, and the request to send it, or the response
+   * that refuses it. Tenancy is resolved here in the Worker, the trust
+   * boundary: the DO only ever sees the tenant this resolved.
+   */
+  const routeToThread = async (
+    request: Request,
+    env: Record<string, unknown>,
+    threadId: string,
+    init: { url?: string; method?: string; body?: BodyInit | null } = {},
+  ): Promise<{ stub: DurableObjectStub; request: Request } | Response> => {
+    const ns = env[binding] as DurableObjectNamespace | undefined;
     if (!ns) {
-      return c.json({ error: `Missing Durable Object binding: "${binding}"` }, 500);
+      return Response.json({ error: `Missing Durable Object binding: "${binding}"` }, { status: 500 });
     }
-    const threadId = c.req.header('x-thread-id') ?? 'default';
-    const id = ns.idFromName(threadId);
-    const stub = ns.get(id);
-    return stub.fetch(c.req.raw);
+    let tenantId: string | undefined;
+    if (config.resolveTenant) {
+      tenantId = (await config.resolveTenant(request.clone() as Request, env)) ?? undefined;
+      if (!tenantId) return Response.json({ error: 'Tenant not resolved' }, { status: 403 });
+    } else if (isReservedThreadId(threadId)) {
+      return Response.json({ error: 'Reserved thread id' }, { status: 400 });
+    }
+    const stub = ns.get(ns.idFromName(agentObjectName(threadId, tenantId)));
+    return { stub, request: forwardToAgent(request, { ...init, threadId, tenantId }) };
+  };
+
+  const send = async (
+    routed: { stub: DurableObjectStub; request: Request } | Response,
+  ): Promise<Response> => (routed instanceof Response ? routed : routed.stub.fetch(routed.request));
+
+  app.post('/chat', async (c) => {
+    const threadId = c.req.header('x-thread-id') ?? c.req.query('threadId') ?? 'default';
+    return send(await routeToThread(c.req.raw, c.env as Record<string, unknown>, threadId));
   });
 
   app.get('/history', async (c) => {
-    const env = c.env as Record<string, DurableObjectNamespace>;
-    const ns = env[binding];
-    if (!ns) {
-      return c.json({ error: `Missing Durable Object binding: "${binding}"` }, 500);
-    }
     const threadId = c.req.query('threadId') ?? 'default';
-    const id = ns.idFromName(threadId);
-    const stub = ns.get(id);
-    return stub.fetch(new Request('https://do/history'));
+    return send(
+      await routeToThread(c.req.raw, c.env as Record<string, unknown>, threadId, {
+        url: 'https://do/history',
+        method: 'GET',
+      }),
+    );
   });
 
   app.delete('/history', async (c) => {
-    const env = c.env as Record<string, DurableObjectNamespace>;
-    const ns = env[binding];
-    if (!ns) {
-      return c.json({ error: `Missing Durable Object binding: "${binding}"` }, 500);
-    }
     const threadId = c.req.query('threadId') ?? 'default';
-    const id = ns.idFromName(threadId);
-    const stub = ns.get(id);
-    return stub.fetch(new Request('https://do/history', { method: 'DELETE' }));
+    return send(
+      await routeToThread(c.req.raw, c.env as Record<string, unknown>, threadId, {
+        url: 'https://do/history',
+        method: 'DELETE',
+        body: null,
+      }),
+    );
   });
 
   /**
@@ -929,19 +1048,11 @@ export function createAgent(config: AgentConfig) {
       return c.json({ error: 'Unauthorized' }, 401);
     }
 
-    const env = c.env as Record<string, DurableObjectNamespace>;
-    const ns = env[binding];
-    if (!ns) {
-      return c.json({ error: `Missing Durable Object binding: "${binding}"` }, 500);
-    }
     const threadId = c.req.header('x-thread-id') ?? c.req.query('threadId') ?? 'default';
-    const id = ns.idFromName(threadId);
-    const stub = ns.get(id);
-    return stub.fetch(
-      new Request('https://do/mcp', {
+    return send(
+      await routeToThread(c.req.raw, c.env as Record<string, unknown>, threadId, {
+        url: 'https://do/mcp',
         method: 'POST',
-        body: await c.req.text(),
-        headers: { 'content-type': 'application/json' },
       }),
     );
   });
@@ -952,6 +1063,9 @@ export function createAgent(config: AgentConfig) {
   app.get('/mcp/tools', async (c) => {
     if (mcpUnauthorized(c.env as Record<string, unknown>, c.req.header('Authorization') ?? '')) {
       return c.json({ error: 'Unauthorized' }, 401);
+    }
+    if (config.resolveTenant && !(await config.resolveTenant(c.req.raw.clone() as Request, c.env as Record<string, unknown>))) {
+      return c.json({ error: 'Tenant not resolved' }, 403);
     }
     const mcpServer = createMcpServer(config.tools ?? []);
     return c.json({ tools: mcpServer.tools });

@@ -1,3 +1,5 @@
+import { TENANT_HEADER, THREAD_HEADER, agentObjectName, encodeHeaderId } from './tenancy.js';
+
 /**
  * Multi-Agent Orchestration
  * 
@@ -10,6 +12,20 @@ export interface AgentReference {
   binding: string;
   /** Optional thread/instance ID (defaults to 'default') */
   threadId?: string;
+  /**
+   * The tenant the thread belongs to. Required when the target agent sets
+   * `resolveTenant`: it addresses that tenant's Durable Object and memory.
+   * Pass only a tenant your own code has already resolved.
+   */
+  tenantId?: string;
+}
+
+function agentRequest(agent: AgentReference, threadId: string, url: string, init: RequestInit = {}): Request {
+  const headers = new Headers(init.headers);
+  headers.set('x-thread-id', encodeHeaderId(threadId));
+  headers.set(THREAD_HEADER, encodeHeaderId(threadId));
+  if (agent.tenantId !== undefined) headers.set(TENANT_HEADER, encodeHeaderId(agent.tenantId));
+  return new Request(url, { ...init, headers });
 }
 
 export interface AgentMessage {
@@ -69,15 +85,11 @@ export async function routeToAgent(
   }
   
   const threadId = agent.threadId ?? 'default';
-  const id = ns.idFromName(threadId);
-  const stub = ns.get(id);
+  const stub = ns.get(ns.idFromName(agentObjectName(threadId, agent.tenantId)));
   
-  const response = await stub.fetch(new Request('https://agent/chat', {
+  const response = await stub.fetch(agentRequest(agent, threadId, 'https://agent/chat', {
     method: 'POST',
-    headers: { 
-      'content-type': 'application/json',
-      'x-thread-id': threadId,
-    },
+    headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ message }),
   }));
 
@@ -110,10 +122,9 @@ export async function getAgentHistory(
   }
   
   const threadId = agent.threadId ?? 'default';
-  const id = ns.idFromName(threadId);
-  const stub = ns.get(id);
+  const stub = ns.get(ns.idFromName(agentObjectName(threadId, agent.tenantId)));
   
-  const response = await stub.fetch(new Request('https://agent/history'));
+  const response = await stub.fetch(agentRequest(agent, threadId, 'https://agent/history'));
   if (!response.ok) {
     throw new Error(`Failed to get agent history: ${response.status}`);
   }
@@ -135,10 +146,9 @@ export async function clearAgentHistory(
   }
   
   const threadId = agent.threadId ?? 'default';
-  const id = ns.idFromName(threadId);
-  const stub = ns.get(id);
+  const stub = ns.get(ns.idFromName(agentObjectName(threadId, agent.tenantId)));
   
-  const response = await stub.fetch(new Request('https://agent/history', { method: 'DELETE' }));
+  const response = await stub.fetch(agentRequest(agent, threadId, 'https://agent/history', { method: 'DELETE' }));
   if (!response.ok) {
     throw new Error(`Failed to clear agent history: ${response.status}`);
   }
@@ -159,10 +169,9 @@ export async function callAgentTool(
   }
   
   const threadId = agent.threadId ?? 'default';
-  const id = ns.idFromName(threadId);
-  const stub = ns.get(id);
+  const stub = ns.get(ns.idFromName(agentObjectName(threadId, agent.tenantId)));
   
-  const response = await stub.fetch(new Request('https://agent/mcp', {
+  const response = await stub.fetch(agentRequest(agent, threadId, 'https://agent/mcp', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -207,10 +216,9 @@ export async function listAgentTools(
   }
   
   const threadId = agent.threadId ?? 'default';
-  const id = ns.idFromName(threadId);
-  const stub = ns.get(id);
+  const stub = ns.get(ns.idFromName(agentObjectName(threadId, agent.tenantId)));
   
-  const response = await stub.fetch(new Request('https://agent/mcp', {
+  const response = await stub.fetch(agentRequest(agent, threadId, 'https://agent/mcp', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({

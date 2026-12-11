@@ -3,6 +3,7 @@ import type { ObservabilityConfig } from './observability.js';
 import type { AiGatewayConfig } from './providers.js';
 import type { GraphMemory } from './graph.js';
 import type { RecursiveMemory } from './recursive.js';
+import type { TenantResolver } from './tenancy.js';
 
 /** Context passed as second argument to tool handlers. */
 export interface ToolContext {
@@ -12,6 +13,10 @@ export interface ToolContext {
   recursive?: RecursiveMemory;
   /** Raw Worker env — use sparingly; prefer typed bindings. */
   env?: Record<string, unknown>;
+  /** The tenant `resolveTenant` gave this turn; undefined without tenancy. Scope any lookup by it. */
+  tenantId?: string;
+  /** The conversation thread this turn belongs to. */
+  threadId?: string;
 }
 
 export interface ToolDefinition<T extends z.ZodType = z.ZodType> {
@@ -25,6 +30,38 @@ export interface ToolDefinition<T extends z.ZodType = z.ZodType> {
     rawArgs: unknown,
     zodError: z.ZodError,
   ) => unknown | Promise<unknown>;
+}
+
+export interface ContextRequest {
+  /** The user's message for this turn. */
+  message: string;
+  threadId: string;
+  /** The tenant `resolveTenant` gave this turn; undefined without tenancy. */
+  tenantId?: string;
+  env: Record<string, unknown>;
+  /** Aborted when the provider's `timeoutMs` passes; its result is then ignored. */
+  signal: AbortSignal;
+}
+
+export interface ContextProvider {
+  /** Labels the block in the prompt and in telemetry. */
+  name: string;
+  /**
+   * `turn` (default): placed in this turn's user message, ahead of what the
+   * user said, and never persisted. Right for retrieved passages: the cached
+   * system prompt and history prefix stay byte-identical across turns.
+   *
+   * `system`: appended to the system prompt. Right for content that is the
+   * same on every turn of a tenant, such as a business brief; anything that
+   * varies per turn here defeats the system-prompt cache.
+   */
+  placement?: 'turn' | 'system';
+  /**
+   * How long the turn waits for this provider. Past it the turn goes ahead
+   * without the block. Unset means the turn waits for it.
+   */
+  timeoutMs?: number;
+  provide(request: ContextRequest): Promise<string | null | undefined> | string | null | undefined;
 }
 
 export interface EpisodicConfig {
@@ -43,6 +80,25 @@ export interface SemanticConfig {
   aiBinding?: string;
   /** Number of semantic results to inject. Defaults to 3. */
   topK?: number;
+  /**
+   * Workers AI embedding model. Its output dimensions must match the index's.
+   * Defaults to `@cf/baai/bge-base-en-v1.5` (768 dimensions). Changing it
+   * needs a new index: vectors from two models are not comparable.
+   */
+  model?: string;
+  /** Results scoring at or below this are not injected. Defaults to 0.7. */
+  minScore?: number;
+  /**
+   * `namespaced` (default): vectors are written to and searched in one
+   * namespace, the tenant's or `agent:<name>`.
+   * `unscoped`: the 1.0 behaviour, with no namespace on writes or searches,
+   * so an index's existing vectors keep being found after an upgrade. Every
+   * agent and thread sharing the index can then see one another's memory.
+   * Use it only for an index that holds one agent's data. It cannot be
+   * combined with `resolveTenant`, and a call that carries a tenant id is
+   * still namespaced.
+   */
+  scope?: 'namespaced' | 'unscoped';
 }
 
 export interface GraphConfig {
@@ -78,6 +134,12 @@ export interface GraphConfig {
    * Guards against very large context blocks. Defaults to 5.
    */
   maxContextEntities?: number;
+  /**
+   * With `resolveTenant`: `separate` (default) gives each tenant the graph
+   * `<graphId>:tenant:<id>`; `shared` keeps one graph for every tenant, for
+   * a graph that holds no tenant data or that your tools scope themselves.
+   */
+  tenantGraphs?: 'separate' | 'shared';
 }
 
 export interface RecursiveConfig {
@@ -156,6 +218,24 @@ export interface AgentConfig {
   tools?: ToolDefinition[];
   /** Durable Object binding name in wrangler.toml. Defaults to "AGENT". */
   binding?: string;
+  /**
+   * Resolve the tenant (business, org, account) a request belongs to, from
+   * whatever your Worker trusts: a verified session, an API key, the called
+   * number. Runs in the Worker on every route; never read it from a header
+   * the client controls unless something upstream has verified it.
+   *
+   * With a resolver set, each thread's Durable Object is per tenant, semantic
+   * memory is stored and searched in that tenant's Vectorize namespace, and a
+   * request it resolves to nothing is refused with 403. Without one, semantic
+   * memory is scoped to the agent's own namespace.
+   */
+  resolveTenant?: TenantResolver;
+  /**
+   * Context gathered before every model call: a tenant's brief, retrieved
+   * documents, account state. Providers run in parallel; one that throws or
+   * passes its `timeoutMs` is left out of the turn, which still runs.
+   */
+  context?: ContextProvider[];
   /** Max tool-call loop iterations. Defaults to 10. */
   maxSteps?: number;
   /**
